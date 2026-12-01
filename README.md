@@ -45,10 +45,6 @@
 
 **插件市场**：搜索 `dsh-quick-screenshot`，安装后启用，重启 DSH。
 
-> 仓库说明：GitHub 上的仓库目前仍叫 `dsh-shot-send`，所以 `package.json` 的
-> `repository` / `homepage` / `bugs` 暂时指向它；把仓库改名为 `dsh-quick-screenshot` 之后
-> （GitHub 会重定向旧地址）再同步这三处即可。
-
 **手动**（本地包）：
 
 ```console
