@@ -4,7 +4,8 @@
 #   包页面 → Settings → Publishing access → 添加 trusted publisher：
 #     Provider    = GitHub Actions
 #     Owner       = mznxbcvsdc
-#     Repository  = dsh-shot-send
+#     Repository  = 实际仓库名（本插件已更名 dsh-quick-screenshot；仓库还叫 dsh-shot-send 时
+#                   这里必须填 dsh-shot-send，仓库改名后再同步）
 #     Workflow    = publish.yml
 #     Environment = （留空）
 #

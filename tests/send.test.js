@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { deliverShot, focusComposer } from '../src/client/send.js'
+import { deliverScreenshot, focusComposer } from '../src/client/send.js'
 
-const FILE = { name: 'screenshot.png', type: 'image/png' }
+const FILE = { name: 'capture.png', type: 'image/png' }
 
 /** 造一个最小可用的 conversation / shell，形状对齐 DSH 的真实对象。 */
 function fakeHost(options = {}) {
@@ -49,7 +49,7 @@ function fakeHost(options = {}) {
 
 test('交付：登记草稿附件 → 挂到输入框，不提交', async () => {
   const host = fakeHost()
-  const result = await deliverShot({ ctx: host.ctx, sessionId: 's1', file: FILE })
+  const result = await deliverScreenshot({ ctx: host.ctx, sessionId: 's1', file: FILE })
 
   assert.deepEqual(result, { mode: 'drafted' })
   assert.deepEqual(host.calls.map((call) => call[0]), ['createDrafts', 'addAttachments'])
@@ -58,14 +58,14 @@ test('交付：登记草稿附件 → 挂到输入框，不提交', async () => 
 
 test('交付后把光标还给输入框', async () => {
   const host = fakeHost()
-  await deliverShot({ ctx: host.ctx, sessionId: 's1', file: FILE })
+  await deliverScreenshot({ ctx: host.ctx, sessionId: 's1', file: FILE })
   await new Promise((resolve) => setTimeout(resolve, 10))
   assert.equal(host.calls.some((call) => call[0] === 'focus'), true)
 })
 
 test('输入框已有内容也照样附加——不读也不改用户的文字', async () => {
   const host = fakeHost({ draft: '我正在写一半' })
-  const result = await deliverShot({ ctx: host.ctx, sessionId: 's1', file: FILE })
+  const result = await deliverScreenshot({ ctx: host.ctx, sessionId: 's1', file: FILE })
 
   assert.equal(result.mode, 'drafted')
   assert.equal(host.state.draft, '我正在写一半', '不得覆盖草稿文字')
@@ -74,24 +74,24 @@ test('输入框已有内容也照样附加——不读也不改用户的文字',
 
 test('输入框拒绝挂载：释放附件并报错', async () => {
   const host = fakeHost({ refuseAttach: true })
-  await assert.rejects(() => deliverShot({ ctx: host.ctx, sessionId: 's1', file: FILE }), /拒绝了挂载/)
+  await assert.rejects(() => deliverScreenshot({ ctx: host.ctx, sessionId: 's1', file: FILE }), /拒绝了挂载/)
   assert.deepEqual(host.calls.map((call) => call[0]), ['createDrafts', 'addAttachments', 'release'])
 })
 
 test('输入框正在发送中：拒绝介入', async () => {
   const host = fakeHost({ phase: 'sending' })
-  await assert.rejects(() => deliverShot({ ctx: host.ctx, sessionId: 's1', file: FILE }), /正在发送中/)
+  await assert.rejects(() => deliverScreenshot({ ctx: host.ctx, sessionId: 's1', file: FILE }), /正在发送中/)
   assert.equal(host.calls.length, 0)
 })
 
 test('会话未挂载输入框：给出可诊断信息', async () => {
   const host = fakeHost({ shellMissing: true })
-  await assert.rejects(() => deliverShot({ ctx: host.ctx, sessionId: 's9', file: FILE }), /未挂载/)
+  await assert.rejects(() => deliverScreenshot({ ctx: host.ctx, sessionId: 's9', file: FILE }), /未挂载/)
 })
 
 test('conversation 服务缺失：不静默失败', async () => {
   await assert.rejects(
-    () => deliverShot({ ctx: { get: () => undefined }, sessionId: 's1', file: FILE }),
+    () => deliverScreenshot({ ctx: { get: () => undefined }, sessionId: 's1', file: FILE }),
     /conversation 服务不可用/,
   )
 })

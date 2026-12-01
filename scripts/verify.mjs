@@ -23,7 +23,7 @@ function checkHost() {
     else bad('缺少 apply()')
     if (Array.isArray(module.inject) && module.inject.includes('webServer')) ok(`inject = ${JSON.stringify(module.inject)}`)
     else bad(`inject 不含 webServer：${JSON.stringify(module.inject)}`)
-    if (module.name === 'dsh-shot-send') ok(`name = ${module.name}`)
+    if (module.name === 'dsh-quick-screenshot') ok(`name = ${module.name}`)
     else bad(`name 不符：${module.name}`)
   }).catch((error) => bad(`宿主产物 import 失败：${error.message}`))
 }
@@ -65,7 +65,7 @@ function checkClient() {
   }
 
   if (registered === null) { bad('没有调用 window.__ModuleLoader__.load'); return }
-  if (registered.id !== 'dsh-shot-send') bad(`loader id 不符：${registered.id}`)
+  if (registered.id !== 'dsh-quick-screenshot') bad(`loader id 不符：${registered.id}`)
   else ok(`loader id = ${registered.id}`)
 
   let exported
@@ -83,8 +83,8 @@ function checkClient() {
   else bad('缺少 apply()')
   if (Array.isArray(exported.inject) && exported.inject.includes('slots')) ok(`inject = ${JSON.stringify(exported.inject)}`)
   else bad(`inject 不含 slots：${JSON.stringify(exported.inject)}`)
-  if (typeof exported.ShotButton === 'function') ok('导出 ShotButton()')
-  else bad('缺少 ShotButton()')
+  if (typeof exported.ScreenshotButton === 'function') ok('导出 ScreenshotButton()')
+  else bad('缺少 ScreenshotButton()')
 
   // 真跑一次 apply：槽位名 / id / inject 任一处写错，都会在这里暴露。
   const registrations = []
@@ -114,13 +114,13 @@ function checkClient() {
   if (entry === undefined) { bad('没有注册任何槽位'); return }
   if (entry.options?.name === 'conversation.input.right') ok(`register.name = ${entry.options.name}`)
   else bad(`register.name 不符：${entry.options?.name}`)
-  if (entry.options?.id === 'dsh-shot-send') ok(`register.id = ${entry.options.id}`)
+  if (entry.options?.id === 'dsh-quick-screenshot') ok(`register.id = ${entry.options.id}`)
   else bad(`register.id 不符：${entry.options?.id}`)
   if (typeof entry.options?.inject !== 'function') { bad('register 缺少 inject（拿不到 sessionId）'); return }
   const props = entry.options.inject('session-1')
   if (props?.sessionId === 'session-1' && props?.ctx === ctx) ok('inject 透出 sessionId 与 ctx')
   else bad(`inject 返回不符：${JSON.stringify(Object.keys(props ?? {}))}`)
-  if (typeof entry.component === 'function') ok('槽位挂载了 ShotButton')
+  if (typeof entry.component === 'function') ok('槽位挂载了 ScreenshotButton')
   else bad('槽位组件不是函数')
 }
 

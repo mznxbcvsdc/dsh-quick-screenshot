@@ -71,7 +71,7 @@ function buildClient() {
   }
 
   return `window.__ModuleLoader__.load({
-  id: "dsh-shot-send",
+  id: "dsh-quick-screenshot",
   factory: (require) => {
     var module = { exports: {} }
     var exports = module.exports
@@ -82,7 +82,7 @@ ${parts.join('\n\n')}
 
     exports.apply = apply
     exports.inject = inject
-    exports.ShotButton = ShotButton
+    exports.ScreenshotButton = ScreenshotButton
     exports.HOTKEY = HOTKEY
     return module.exports
   }

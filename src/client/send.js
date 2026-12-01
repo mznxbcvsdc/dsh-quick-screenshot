@@ -70,7 +70,7 @@ export function focusComposer(shell) {
  * @param {File} params.file 截图文件（image/png）
  * @returns {Promise<{mode: 'drafted'}>}
  */
-export async function deliverShot({ ctx, sessionId, file }) {
+export async function deliverScreenshot({ ctx, sessionId, file }) {
   const { conversation, shell } = composerOf(ctx, sessionId)
   const state = shell.state.getSnapshot()
 

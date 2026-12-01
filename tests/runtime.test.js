@@ -18,8 +18,8 @@ function runScript(args) {
 
 test('框选脚本能被定位到 runtime/', () => {
   const script = findScriptPath()
-  assert.ok(script !== null, '找不到 runtime/shot-win32.py')
-  assert.ok(script.endsWith('shot-win32.py'), script)
+  assert.ok(script !== null, '找不到 runtime/screenshot-win32.py')
+  assert.ok(script.endsWith('screenshot-win32.py'), script)
 })
 
 test('纯函数自检：几何/裁剪/压暗表/PNG 编码', async (t) => {
@@ -50,14 +50,31 @@ test('pickRegion 把 exit 2 翻成 { cancelled: true } 而不是抛错', async (
     t.skip('本机没有可用的 Python')
     return
   }
-  const previous = process.env.DSH_SHOT_SELFTEST
-  process.env.DSH_SHOT_SELFTEST = 'selftest-cancel'
+  const previous = process.env.DSH_SCREENSHOT_SELFTEST
+  process.env.DSH_SCREENSHOT_SELFTEST = 'selftest-cancel'
   try {
     const result = await pickRegion()
     assert.deepEqual(result, { cancelled: true })
   } finally {
-    if (previous === undefined) delete process.env.DSH_SHOT_SELFTEST
-    else process.env.DSH_SHOT_SELFTEST = previous
+    if (previous === undefined) delete process.env.DSH_SCREENSHOT_SELFTEST
+    else process.env.DSH_SCREENSHOT_SELFTEST = previous
+  }
+})
+
+test('dsh 模式同样遵守取消契约（mode 确实透传到子进程）', async (t) => {
+  const python = await resolvePython()
+  if (python === null || python === '') {
+    t.skip('本机没有可用的 Python')
+    return
+  }
+  const previous = process.env.DSH_SCREENSHOT_SELFTEST
+  process.env.DSH_SCREENSHOT_SELFTEST = 'selftest-cancel'
+  try {
+    const result = await pickRegion({ mode: 'dsh' })
+    assert.deepEqual(result, { cancelled: true })
+  } finally {
+    if (previous === undefined) delete process.env.DSH_SCREENSHOT_SELFTEST
+    else process.env.DSH_SCREENSHOT_SELFTEST = previous
   }
 })
 
@@ -67,19 +84,19 @@ test('并发保护：一次只允许一个框选', async (t) => {
     t.skip('本机没有可用的 Python')
     return
   }
-  process.env.DSH_SHOT_SELFTEST = 'selftest-cancel'
+  process.env.DSH_SCREENSHOT_SELFTEST = 'selftest-cancel'
   try {
     const [first, second] = await Promise.allSettled([pickRegion(), pickRegion()])
     const rejected = [first, second].filter((entry) => entry.status === 'rejected')
     assert.equal(rejected.length, 1, '第二次调用应被拒绝')
     assert.match(String(rejected[0].reason?.message ?? ''), /已有一次框选/)
   } finally {
-    delete process.env.DSH_SHOT_SELFTEST
+    delete process.env.DSH_SCREENSHOT_SELFTEST
   }
 })
 
-test('真实浮层端到端（默认跳过，设 DSH_SHOT_UI_TEST=1 启用）', async (t) => {
-  if (process.env.DSH_SHOT_UI_TEST !== '1') {
+test('真实浮层端到端（默认跳过，设 DSH_SCREENSHOT_UI_TEST=1 启用）', async (t) => {
+  if (process.env.DSH_SCREENSHOT_UI_TEST !== '1') {
     t.skip('会短暂接管屏幕，默认不跑')
     return
   }
@@ -88,8 +105,8 @@ test('真实浮层端到端（默认跳过，设 DSH_SHOT_UI_TEST=1 启用）', 
     t.skip('本机没有可用的 Python')
     return
   }
-  process.env.DSH_SHOT_SELFTEST = 'selftest-ui'
-  process.env.DSH_SHOT_HIDE = '0'
+  process.env.DSH_SCREENSHOT_SELFTEST = 'selftest-ui'
+  process.env.DSH_SCREENSHOT_HIDE = '0'
   try {
     const result = await pickRegion()
     assert.equal(result.cancelled, undefined)
@@ -97,7 +114,7 @@ test('真实浮层端到端（默认跳过，设 DSH_SHOT_UI_TEST=1 启用）', 
     assert.equal(result.height, 400)
     assert.match(result.dataUrl, /^data:image\/png;base64,iVBOR/)
   } finally {
-    delete process.env.DSH_SHOT_SELFTEST
-    delete process.env.DSH_SHOT_HIDE
+    delete process.env.DSH_SCREENSHOT_SELFTEST
+    delete process.env.DSH_SCREENSHOT_HIDE
   }
 })

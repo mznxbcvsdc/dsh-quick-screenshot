@@ -1,35 +1,62 @@
-# dsh-shot-send
+# dsh-quick-screenshot
 
-> 给 DeepSeek Harness（DSH）桌面端的**截图提问**：按一下，整个屏幕变暗，拖拽框选任意区域，
+> 给 DeepSeek Harness（DSH）桌面端的**截图提问**：按一下，屏幕冻结压暗，拖拽框选任意区域，
 > 松手即完成——图片落进当前会话的输入框，接着写你的问题，回车发送。
 
+两个取景，收在同一枚相机按钮的二级菜单里（白色浮层、两行、中文标注，跟宿主自身的浮层一个观感）：
+
+| 菜单项 | 截什么 | 什么时候用 |
+|---|---|---|
+| 截取屏幕（`Ctrl+Alt+S`） | 收起 DSH 后抓**整个桌面** | 截别的程序、网页、报错框 |
+| 截取 DSH 界面（`Ctrl+Alt+Shift+S`） | 不动 DSH，只抓 **DSH 自己的窗口** | DSH 界面画歪了、插件面板不对，截下来问模型 |
+
+两个快捷键直达，不用过菜单。
+
 不同于「在对话框里贴一张缩略图再框」的做法：这里框选发生在**真实屏幕上**，1:1 像素，
-你看到的就是桌面本来的样子。抓屏与框选全程在内存里完成，不产生任何本地图片文件。
+你看到的就是它本来的样子。抓屏与框选全程在内存里完成，不产生任何本地图片文件。
 
 ## 效果
 
 ```
-Ctrl+Alt+S（或点输入框右侧相机按钮）
+点输入框右侧相机按钮 → 紧凑的两行菜单（悬停看说明）
+   截取屏幕       Ctrl+Alt+S
+   截取 DSH 界面  Ctrl+Alt+Shift+S
+```
+
+```
+选「截取屏幕」（或 Ctrl+Alt+S）
   → DSH 窗口自动最小化，整屏冻结并压暗
   → 拖拽框选，选区内保持原色，右下角显示像素尺寸
   → 松手 → 图片进入输入框，光标交回给你
   → 写问题、回车发送
 ```
 
-`Esc` 或右键随时取消。
+```
+选「截取 DSH 界面」（或 Ctrl+Alt+Shift+S）
+  → DSH 窗口保持原样（不最小化），只有它自己被冻结压暗，窗口外是纯黑并带一圈虚线
+  → 拖拽框选 DSH 界面；双击＝整窗，省一次拖拽
+  → 松手 → 图片进入输入框，接着问「这里为什么不对」
+```
+
+菜单里 `↑/↓` 移动、`Enter` 选中、`Esc` 或点外面关闭。两个快捷键在输入框里打字时也照常
+生效（组合键不会打出字）；截图浮层上 `Esc` 或右键随时取消。
 
 ## 安装
 
-**插件市场**：搜索 `dsh-shot-send`，安装后启用，重启 DSH。
+**插件市场**：搜索 `dsh-quick-screenshot`，安装后启用，重启 DSH。
+
+> 仓库说明：GitHub 上的仓库目前仍叫 `dsh-shot-send`，所以 `package.json` 的
+> `repository` / `homepage` / `bugs` 暂时指向它；把仓库改名为 `dsh-quick-screenshot` 之后
+> （GitHub 会重定向旧地址）再同步这三处即可。
 
 **手动**（本地包）：
 
 ```console
 # 在 profile 的 package.json 里加 link 依赖，并把它列进 dsh.profile.bundles
-dsh plugin --profile <profile> add /path/to/dsh-shot-send
+dsh plugin --profile <profile> add /path/to/dsh-quick-screenshot
 ```
 
-重启后判据：输入框右侧出现相机图标。
+重启后判据：输入框右侧出现相机图标，点开有两个中文选项。
 
 ## 依赖
 
@@ -40,20 +67,27 @@ dsh plugin --profile <profile> add /path/to/dsh-shot-send
 | DSH | `>= 0.2.2-rc.1` |
 | Node | `^22.19 \|\| >=24` |
 
-找不到 Python 时插件会明确报错。可用 `DSH_SHOT_PYTHON` 指定解释器路径。
+找不到 Python 时插件会明确报错。可用 `DSH_SCREENSHOT_PYTHON` 指定解释器路径。
 
 ## 隐私
 
 - 抓屏、压暗、裁剪、编码全在内存中完成，**不写任何临时文件**，不经剪贴板。
 - 图片进入输入框后作为会话附件上传——这是 DSH 附件子系统的既定行为（每张被接受的图片都会
   规范化并保存），也是对话内容本身的一部分。插件无法、也不应绕过它。
-- 截图前会把 DSH 窗口最小化，避免截到自己；可用 `DSH_SHOT_HIDE=0` 关闭该行为。
+- 「截整个桌面」会在截图前把 DSH 窗口最小化，避免截到自己；可用 `DSH_SCREENSHOT_HIDE=0` 关闭。
+- 「截 DSH 窗口」**只抓 DSH 那个窗口的像素**，桌面壁纸和其它程序不会进图。
 
 ## 已知限制
 
 1. 仅 Windows。macOS / Linux 未实现，会返回明确错误而不是静默失败。
 2. 快捷键是**页面级**的（DSH 窗口有焦点时生效），没有系统级热键。
 3. 多显示器按虚拟桌面整体抓取；若虚拟桌面原点为负（副屏在主屏左/上方），浮层会退化为贴主屏。
+4. 「截 DSH 窗口」抓的是窗口**自己的内容**（`PrintWindow`）：被别的程序挡住也能抓，
+   不需要把 DSH 抢到最前，也不会把桌面或其它窗口拍进去。个别 GPU 合成器上 `PrintWindow`
+   不生效时，插件会自动退回「把 DSH 抬到最前 + 屏幕抓取」，多一闪而已，图仍是对的。
+   窗口被最小化时找不到它，会明确报错让你先展开，而不是给一张黑图。
+5. 同一时刻只允许一次框选。
+6. 菜单打开时会记住按钮位置：窗口尺寸变化或点到外面就收起；会话边出字边滚动不会把它顶掉。
 
 ## 开发
 
@@ -67,9 +101,24 @@ npm run build        # 只构建（产物在 lib/）
 浮层排版调试（不需要装进 DSH）：
 
 ```console
-python runtime/shot-win32.py --selftest        # 纯函数自检，不开窗
-python runtime/shot-win32.py --selftest-shot out.png   # 开浮层并抓下用户视角的画面
+python runtime/screenshot-win32.py --selftest        # 纯函数自检，不开窗
+python runtime/screenshot-win32.py --selftest-view out.png   # 开浮层并抓下用户视角的画面
+python runtime/screenshot-win32.py --selftest-window         # 只报告能找到哪个应用窗口
 ```
+
+`--selftest-window` 与 `DSH_SCREENSHOT_WINDOW=<hwnd>` 是排障用的：后者可以直接指定窗口句柄，
+跳过「按进程祖先找窗口」，方便在 DSH 之外复现窗口截取。
+
+## 更新记录
+
+- **0.2.0** —— 更名 `dsh-shot-send` → `dsh-quick-screenshot`：它做的是「把截图送进输入框去提问」，
+  而不是「截图发送」。同时新增「截取 DSH 界面」：不最小化窗口，只截 DSH 自己的窗口，
+  选区限制在窗口内（虚线框标出范围），双击选整窗；新增宿主 `mode: 'dsh'` 与快捷键
+  `Ctrl+Alt+Shift+S`。入口收成一枚相机按钮 + 中文二级菜单（截取屏幕 / 截取 DSH 界面），
+  避免两个图标混淆；相机按钮的位置、`Ctrl+Alt+S`、整屏截图的参数默认值与最小化时序全部没变。
+  另外修了几处体验：快捷键在输入框里也能用、成功提示改成顶部深色 toast（跟随主题）、
+  dsh 模式浮层加了虚线边框与深色底提示条、等待超时提示改成中文。
+- 0.1.1 —— 首个市场版（原名 `dsh-shot-send`）。
 
 ## 许可
 
