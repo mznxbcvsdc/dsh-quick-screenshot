@@ -113,6 +113,9 @@ jobs:
             tail -n 6 publish.log
           else
             echo "::error::npm publish 失败"
-            tail -n 30 publish.log | sed 's/^/::error::/'
+            # GitHub 每个步骤只展示有限条注解，所以先挑出 npm 的报错行，
+            # 再把最后几行补上；不然一屏 npm notice 会把真正的原因挤掉。
+            grep -iE "npm (error|ERR!)" publish.log | head -n 8 | sed 's/^/::error::/' || true
+            tail -n 5 publish.log | sed 's/^/::error::/'
             exit 1
           fi
