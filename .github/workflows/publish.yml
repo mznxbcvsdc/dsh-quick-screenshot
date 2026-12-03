@@ -37,6 +37,9 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          # 要读 tag 注释当发布说明，必须把 tag 对象也取下来。
+          fetch-depth: 0
 
       - uses: actions/setup-node@v4
         with:
@@ -145,15 +148,19 @@ jobs:
             tail -n 8 publish.log | sed 's/^/::warning::/'
           fi
 
-      - name: 创建 GitHub Release（不存在才建）
+      - name: 同步 GitHub Release 说明（用 tag 注释）
         if: startsWith(github.ref, 'refs/tags/v')
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          # tag 注释就是发布说明；末尾再补一行 npm 版本链接。
+          {
+            git tag -l --format='%(contents)' "$GITHUB_REF_NAME"
+            printf '\nnpm: https://www.npmjs.com/package/dsh-quick-screenshot/v/%s\n' "${GITHUB_REF_NAME#v}"
+          } > release-notes.md
           if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
-            echo "Release $GITHUB_REF_NAME 已存在，跳过"
+            gh release edit "$GITHUB_REF_NAME" --notes-file release-notes.md
           else
-            printf 'npm: https://www.npmjs.com/package/dsh-quick-screenshot/v/%s\n' "${GITHUB_REF_NAME#v}" \
-              | gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes-file - --verify-tag
+            gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes-file release-notes.md --verify-tag
           fi
