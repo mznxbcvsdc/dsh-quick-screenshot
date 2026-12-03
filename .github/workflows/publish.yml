@@ -11,7 +11,7 @@
 # 之后发版只剩两步：
 #   1. 改 package.json 的 version（例如 0.1.2）并提交推送；
 #   2. git tag v0.1.2 && git push origin v0.1.2
-# 本工作流校验「tag 与 package.json 版本一致」→ 构建 → 校验 → 测试 → 发布。
+# 本工作流校验「tag 与 package.json 版本一致」→ 构建 → 校验 → 测试 → 发布 → 建 Release。
 #
 # 为什么是 windows-latest：本插件只支持 Windows，tests/runtime.test.js 里有两条会真的
 # 调 pickRegion()，在 Linux 上会因平台检查直接抛错；换到 Windows 才能让测试如实通过。
@@ -27,7 +27,8 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  # 发布后还要用 GITHUB_TOKEN 建 Release，所以 contents 需要写权限。
+  contents: write
   # OIDC：npm 用这个身份换取一次性的短期发布凭证，不再需要长期 token。
   id-token: write
 
@@ -142,4 +143,17 @@ jobs:
           echo "::notice::registry 版本：$(npm view dsh-quick-screenshot versions --registry https://registry.npmjs.org/ 2>&1 | tr -d "\n" | cut -c1-200)"
           if [ -f publish.log ]; then
             tail -n 8 publish.log | sed 's/^/::warning::/'
+          fi
+
+      - name: 创建 GitHub Release（不存在才建）
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+            echo "Release $GITHUB_REF_NAME 已存在，跳过"
+          else
+            printf 'npm: https://www.npmjs.com/package/dsh-quick-screenshot/v/%s\n' "${GITHUB_REF_NAME#v}" \
+              | gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes-file - --verify-tag
           fi
