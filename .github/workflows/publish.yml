@@ -37,9 +37,6 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-        with:
-          # 要读 tag 注释当发布说明，必须把 tag 对象也取下来。
-          fetch-depth: 0
 
       - uses: actions/setup-node@v4
         with:
@@ -154,9 +151,17 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          # tag 注释就是发布说明；末尾再补一行 npm 版本链接。
+          # 读 tag 对象本身的注释（annotated tag）。不用本地 git tag：checkout 取到的是
+          # 剥开的提交，%(contents) 会变成提交信息。这里直接问 API 要 tag 对象的 message。
+          tag_type=$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${GITHUB_REF_NAME}" --jq .object.type)
+          tag_sha=$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${GITHUB_REF_NAME}" --jq .object.sha)
+          if [ "$tag_type" = "tag" ]; then
+            gh api "repos/${GITHUB_REPOSITORY}/git/tags/${tag_sha}" --jq .message > tag-message.txt
+          else
+            : > tag-message.txt
+          fi
           {
-            git tag -l --format='%(contents)' "$GITHUB_REF_NAME"
+            cat tag-message.txt
             printf '\nnpm: https://www.npmjs.com/package/dsh-quick-screenshot/v/%s\n' "${GITHUB_REF_NAME#v}"
           } > release-notes.md
           if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
