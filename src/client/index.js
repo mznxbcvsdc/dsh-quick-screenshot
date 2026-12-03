@@ -3,7 +3,12 @@
  *
  * 输入框右侧一枚相机按钮：点开是一个中文二级菜单，选「截取屏幕」或「截取 DSH 界面」，
  * 再让宿主弹出覆盖整个屏幕的框选浮层 → 把裁剪结果交给输入框。
- * 两个快捷键仍然直达，不用过菜单。
+ *
+ * 三条触发路径，最终都落到同一个交付动作：
+ *   1. 点按钮 / 选菜单（渲染层发起，POST /screenshot/api/pick）；
+ *   2. 全局快捷键（宿主注册 RegisterHotKey，抓完经 SSE 推 base64 过来）——
+ *      DSH 在桌面、在别的应用后面、甚至焦点在插件页的 iframe 里都能用；
+ *   3. 页面级 keydown（只在热键进程不可用时兜底，且只在 DSH 有焦点时有效）。
  *
  * 为什么框选在宿主做：DSH 桌面端禁止渲染层使用 getDisplayMedia（主进程把
  * setDisplayMediaRequestHandler 实现成 callback({})），而网页内的遮罩只能覆盖
@@ -18,7 +23,7 @@ import { deliverScreenshot } from './send.js'
 /** 取景方式。与宿主 /screenshot/api/pick 的 mode 一一对应。 */
 export const MODES = ['screen', 'dsh']
 
-/** 快捷键（页面级：DSH 窗口有焦点时生效；无壳则无法注册系统级热键）。 */
+/** 快捷键（页面级兜底：DSH 窗口有焦点、且全局热键没能注册时才用）。 */
 export const HOTKEY = { key: 's', ctrl: true, alt: true, shift: false }
 
 /** 每个取景一条绑定：Shift 多按一下就是「截 DSH 自己」。 */
@@ -29,6 +34,18 @@ export const HOTKEYS = [
 
 /** 菜单宽度（px）：原生浮层那种窄条，定位时用它把弹层右对齐到按钮。 */
 const MENU_WIDTH = 216
+
+/** 已挂载的按钮实例：全局热键的结果要交给「当前看得见的那个会话」。 */
+const mountedButtons = new Set()
+
+/** 页面级快捷键让位给全局热键：宿主说热键进程就绪，就不再自己响应 keydown。 */
+let hostHotkey = false
+
+/** 页面身份：多个窗口同时收到热键结果时，用它抢交付权（同一个 seq 只交一次）。 */
+const pageToken = Math.random().toString(36).slice(2) + Date.now().toString(36)
+
+/** SSE 连接状态：只建一条，所有会话共用。 */
+let eventStream = null
 
 const STRINGS = {
   zh: {
@@ -124,6 +141,125 @@ function isTypingTarget(target) {
   return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT'
 }
 
+/** 解析一条 SSE 事件的 JSON；坏包直接丢掉，不能让它打断整条流。 */
+function parseEventData(event) {
+  try {
+    const parsed = JSON.parse(event.data)
+    return parsed !== null && typeof parsed === 'object' ? parsed : null
+  } catch {
+    return null
+  }
+}
+
+/** 元素真的布局出来了（不是 display:none / 零尺寸）。 */
+function isLaidOut(element) {
+  return element !== null && element !== undefined && element.isConnected && element.getClientRects().length > 0
+}
+
+/**
+ * 挑一个交付目标：优先「看得见且含焦点」的那个会话，其次最后挂载的可见会话，
+ * 最后退回最后挂载的那个（例如设置页盖住了会话区，输入框服务通常还活着）。
+ * @returns {object|null}
+ */
+function pickDeliveryTarget() {
+  const entries = [...mountedButtons]
+  if (entries.length === 0) return null
+  const laidOut = entries.filter((entry) => isLaidOut(entry.root?.()))
+  const focused = laidOut.find((entry) => {
+    const root = entry.root?.()
+    return root !== null && root !== undefined && root.contains(document.activeElement)
+  })
+  if (focused !== undefined) return focused
+  if (laidOut.length > 0) return laidOut[laidOut.length - 1]
+  return entries[entries.length - 1]
+}
+
+/**
+ * 抢一次事件的交付权：同一个 seq 只让一个窗口交付。
+ * 先占位、隔一拍再读回来——最后写入者胜，输的那个安静退出。
+ * @param {number|undefined} seq
+ * @returns {Promise<boolean>}
+ */
+async function claimSequence(seq) {
+  if (typeof seq !== 'number') return true
+  try {
+    const key = `dsh-quick-screenshot/claim/${seq}`
+    if (window.localStorage.getItem(key) !== null) return false
+    window.localStorage.setItem(key, pageToken)
+    await new Promise((resolve) => { window.setTimeout(resolve, 60) })
+    return window.localStorage.getItem(key) === pageToken
+  } catch {
+    // 私密模式/禁用存储：没法去重，就按「我来交付」处理。
+    return true
+  }
+}
+
+/** 收到宿主推来的成品：交给当前会话的输入框。 */
+async function receiveCapturedImage(data) {
+  if (typeof data?.dataUrl !== 'string' || data.dataUrl === '') return
+  const allowed = await claimSequence(data.seq)
+  if (!allowed) return
+  const target = pickDeliveryTarget()
+  if (target === null) return
+  await target.deliver(data)
+}
+
+/**
+ * 建立（并且只建立一条）SSE。
+ * 页面拿不到宿主事件流时（老宿主、路由被拒），退回页面级快捷键。
+ */
+function startEventStream() {
+  if (eventStream !== null) return eventStream
+  if (typeof window === 'undefined' || typeof window.EventSource !== 'function') return null
+
+  let failures = 0
+  const source = new window.EventSource('/screenshot/api/events')
+  eventStream = source
+
+  source.addEventListener('hello', (event) => {
+    const data = parseEventData(event)
+    hostHotkey = data?.globalHotkey === true
+    failures = 0
+  })
+
+  source.addEventListener('hotkey', (event) => {
+    const data = parseEventData(event)
+    const target = pickDeliveryTarget()
+    target?.busy?.(data?.mode ?? null)
+  })
+
+  source.addEventListener('capture', (event) => {
+    const data = parseEventData(event)
+    void receiveCapturedImage(data)
+  })
+
+  source.addEventListener('hotkey-cancel', () => {
+    const target = pickDeliveryTarget()
+    target?.idle?.()
+    target?.toast?.(strings().cancelled, false)
+  })
+
+  source.addEventListener('hotkey-error', (event) => {
+    const data = parseEventData(event)
+    const target = pickDeliveryTarget()
+    target?.idle?.()
+    target?.toast?.(data?.message ?? '截图失败', true)
+  })
+
+  source.onerror = () => {
+    failures += 1
+    // 先假设「热键进程还在、只是这条流断了」不成立：断流时页面级快捷键接管，
+    // 至少 DSH 有焦点时还能截。连续失败说明这个宿主根本不支持这条路由，收掉。
+    hostHotkey = false
+    if (failures > 10) {
+      source.close()
+      if (eventStream === source) eventStream = null
+    }
+  }
+
+  return source
+}
+
 /** 相机：截整个屏幕（老图标，形状没动）。 */
 function cameraIcon() {
   return createElement('svg', { viewBox: '0 0 16 16', width: 15, height: 15, fill: 'none', 'aria-hidden': true },
@@ -163,6 +299,7 @@ export function ScreenshotButton({ sessionId, ctx }) {
     return () => window.clearTimeout(toastTimer.current)
   }, [])
 
+  /** 一次完整的取景：浮层 → 裁剪 → 放进输入框。 */
   const start = useCallback(async (mode) => {
     if (runningRef.current) return
     runningRef.current = true
@@ -178,12 +315,51 @@ export function ScreenshotButton({ sessionId, ctx }) {
       await deliverScreenshot({ ctx, sessionId, file })
       showToast(mode === 'dsh' ? text.draftedDsh : text.drafted, false)
     } catch (reason) {
-      showToast(reason instanceof Error ? reason.message : String(reason), true)
+      const message = reason instanceof Error ? reason.message : String(reason)
+      // 这一句说明另一次取景（多半是刚接管的全局热键）已经在跑了：让位，别报错。
+      if (message.includes('已有一次框选在进行中')) return
+      showToast(message, true)
     } finally {
       runningRef.current = false
       setBusyMode(null)
     }
   }, [ctx, sessionId, showToast, text.cancelled, text.drafted, text.draftedDsh])
+
+  /**
+   * 全局热键那条路：图已经在宿主截好了，这里只负责放进输入框。
+   * 不走 pickRegion，也不碰 runningRef 之外的状态机。
+   */
+  const deliverPushed = useCallback(async (data) => {
+    if (runningRef.current) return
+    runningRef.current = true
+    const mode = data.mode === 'dsh' ? 'dsh' : 'screen'
+    setBusyMode(mode)
+    try {
+      const file = await dataUrlToFile(data.dataUrl, mode === 'dsh' ? 'dsh-window.png' : 'capture.png')
+      await deliverScreenshot({ ctx, sessionId, file })
+      showToast(mode === 'dsh' ? text.draftedDsh : text.drafted, false)
+    } catch (reason) {
+      showToast(reason instanceof Error ? reason.message : String(reason), true)
+    } finally {
+      runningRef.current = false
+      setBusyMode(null)
+    }
+  }, [ctx, sessionId, showToast, text.drafted, text.draftedDsh])
+
+  /** 把本实例登记给事件流：热键结果推过来时，靠这张表挑会话。 */
+  useEffect(() => {
+    const entry = {
+      root: () => anchorRef.current,
+      busy: (mode) => setBusyMode(mode === 'dsh' || mode === 'screen' ? mode : 'screen'),
+      idle: () => setBusyMode(null),
+      toast: (message, isError) => showToast(message, isError),
+      deliver: (data) => deliverPushed(data),
+    }
+    mountedButtons.add(entry)
+    return () => {
+      mountedButtons.delete(entry)
+    }
+  }, [deliverPushed, showToast])
 
   /**
    * 打开菜单：以按钮为锚点，默认向上弹；上方放不下才翻到下方。
@@ -234,7 +410,7 @@ export function ScreenshotButton({ sessionId, ctx }) {
     }
   }, [menuOpen])
 
-  // 快捷键：只在窗口有焦点时可用（无壳拿不到系统级热键）。
+  // 页面级快捷键：只在「全局热键没接管」时兜底（宿主没注册成功、或事件流断了）。
   // 带 Ctrl+Alt 的组合不产生文字，所以在输入框里也照常响应——光标通常在输入框里，
   // 要是那里按不动，这个快捷键基本等于没有。没有修饰键的绑定仍避开输入框。
   useEffect(() => {
@@ -242,6 +418,7 @@ export function ScreenshotButton({ sessionId, ctx }) {
     hotkeyOwner = ownerRef.current
     const onKeyDown = (event) => {
       if (hotkeyOwner !== ownerRef.current) return
+      if (hostHotkey) return
       const binding = HOTKEYS.find((entry) => matchesHotkey(event, entry))
       if (binding === undefined) return
       if (isTypingTarget(event.target) && !(binding.ctrl && binding.alt)) return
@@ -291,28 +468,36 @@ export function ScreenshotButton({ sessionId, ctx }) {
     ]), document.body)
     : null
 
-  return createElement('div', { className: 'qs-btn-wrap' }, [
-    createElement('button', {
-      key: 'trigger',
-      ref: anchorRef,
-      type: 'button',
-      className: 'qs-btn',
-      disabled: busyMode !== null,
-      'data-busy': busyMode !== null ? '1' : '0',
-      'aria-haspopup': 'menu',
-      'aria-expanded': menuOpen ? 'true' : 'false',
-      title: busyMode !== null
-        ? (busyMode === 'dsh' ? text.pickingDsh : text.pickingScreen)
-        : text.tooltip,
-      'aria-label': text.button,
-      onClick: () => { if (menuOpen) setMenuOpen(false); else openMenu() },
-    }, cameraIcon()),
-    menu,
-    toast === null ? null : createElement('div', {
+  // toast 也 portal 到 body：设置页盖住会话区时，composer 可能被隐藏，
+  // 提示挂在它下面会一起消失；fixed 定位放到 body 才总是看得见。
+  const toastNode = toast === null || typeof document === 'undefined'
+    ? null
+    : createPortal(createElement('div', {
       key: 'toast', className: 'qs-toast', 'data-error': toast.isError ? '1' : '0',
       role: 'status', 'aria-live': 'polite',
-    }, toast.message),
-  ])
+    }, toast.message), document.body)
+
+  return [
+    createElement('div', { key: 'wrap', className: 'qs-btn-wrap' }, [
+      createElement('button', {
+        key: 'trigger',
+        ref: anchorRef,
+        type: 'button',
+        className: 'qs-btn',
+        disabled: busyMode !== null,
+        'data-busy': busyMode !== null ? '1' : '0',
+        'aria-haspopup': 'menu',
+        'aria-expanded': menuOpen ? 'true' : 'false',
+        title: busyMode !== null
+          ? (busyMode === 'dsh' ? text.pickingDsh : text.pickingScreen)
+          : text.tooltip,
+        'aria-label': text.button,
+        onClick: () => { if (menuOpen) setMenuOpen(false); else openMenu() },
+      }, cameraIcon()),
+      menu,
+    ]),
+    toastNode,
+  ]
 }
 
 /** 客户端服务依赖：只要槽位；conversation 服务在用到时再取，缺失可诊断且不会卡住加载。 */
@@ -323,6 +508,12 @@ export const inject = ['slots']
  * @param {object} ctx 客户端 cordis 上下文
  */
 export function apply(ctx) {
+  // 一条 SSE，进程内只建一次：热键结果要靠它推回来。
+  startEventStream()
+  ctx.effect?.(() => () => {
+    eventStream?.close?.()
+    eventStream = null
+  }, 'dsh-quick-screenshot: events')
   ctx.slots.inject('conversation.input.right', () => ctx.slots.register({
     name: 'conversation.input.right',
     id: 'dsh-quick-screenshot',

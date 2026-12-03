@@ -22,7 +22,7 @@ const lib = join(root, 'lib')
 const CLIENT_ORDER = ['send.js', 'api.js', 'index.js']
 
 /** 宿主侧要复制的文件。 */
-const HOST_FILES = ['index.js', 'pick.js']
+const HOST_FILES = ['index.js', 'hotkey.js', 'events.js', 'pick.js']
 
 /** 只剥掉 `export ` 关键字本身，保留 async 等修饰。 */
 const EXPORT_DECL = /^export\s+(?=(?:async\s+)?(?:function|const|let|var|class)\b)/
@@ -92,10 +92,12 @@ ${parts.join('\n\n')}
 
 function buildHost() {
   const importTarget = (file, code) => {
-    if (/\bfrom '\.\//.test(code) === false) return
-    const expected = `from './pick.js'`
-    if (file === 'index.js' && !code.includes(expected)) {
-      throw new Error('host/index.js 应只导入 ./pick.js；新增模块请同步 build.mjs')
+    // 宿主的模块之间只允许相对导入，而且目标必须在 HOST_FILES 里，
+    // 否则 lib/ 里会缺文件——这种错在运行期才炸，先在这里拦下。
+    for (const match of code.matchAll(/from '\.\/([^']+)'/g)) {
+      if (!HOST_FILES.includes(match[1])) {
+        throw new Error(`${file}: 导入了未复制的宿主模块 ${match[1]}（请同步 build.mjs 的 HOST_FILES）`)
+      }
     }
   }
   for (const file of HOST_FILES) {

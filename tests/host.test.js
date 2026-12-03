@@ -16,6 +16,8 @@ function mount(options = {}) {
         routes.set(route.path, route)
         return () => routes.delete(route.path)
       },
+      // 有 origin 才会去拉守护进程；测试里给一个假的，让它走「不启动」的分支。
+      getOrigin: options.getOrigin,
     },
     connection: {
       requestRejection(req) {
@@ -33,9 +35,14 @@ function mount(options = {}) {
 
 function fakeReq({ method = 'POST', body = '', headers = {} } = {}) {
   const chunks = body === '' ? [] : [Buffer.from(body)]
+  const listeners = new Map()
   return {
     method,
     headers,
+    on(name, listener) {
+      listeners.set(name, listener)
+      return this
+    },
     async *[Symbol.asyncIterator]() {
       for (const chunk of chunks) yield chunk
     },
@@ -43,19 +50,31 @@ function fakeReq({ method = 'POST', body = '', headers = {} } = {}) {
 }
 
 function fakeRes() {
-  const record = { status: 0, headers: null, body: '' }
-  return {
+  const record = { status: 0, headers: null, body: '', chunks: [], listeners: new Map() }
+  const res = {
     record,
     writeHead(status, headers) { record.status = status; record.headers = headers },
-    end(text) { record.body = text ?? '' },
+    write(text) { record.chunks.push(text) },
+    end(text) {
+      if (text !== undefined) record.chunks.push(text)
+      record.body = record.chunks.join('')
+    },
+    on(name, listener) { record.listeners.set(name, listener); return res },
   }
+  return res
 }
 
-test('注册了两条精确路由，并已挂到 effect 生命周期', () => {
+test('注册四条精确路由，并已挂到 effect 生命周期', () => {
   const { routes, disposers } = mount()
-  assert.deepEqual([...routes.keys()].sort(), ['/screenshot/api/diag', '/screenshot/api/pick'])
+  assert.deepEqual([...routes.keys()].sort(), [
+    '/screenshot/api/diag',
+    '/screenshot/api/events',
+    '/screenshot/api/hotkey',
+    '/screenshot/api/pick',
+  ])
   assert.equal(routes.get('/screenshot/api/pick').kind, 'exact')
-  assert.equal(disposers.length, 2)
+  // 四条路由 + 事件流 + 热键桥，各自一个 effect。
+  assert.equal(disposers.length, 6)
 })
 
 test('闸门拒绝时返回 403，且不进入处理器', async () => {
@@ -130,4 +149,73 @@ test('诊断接口报告平台与 Python 解析结果', async (t) => {
   assert.deepEqual(body.value.modes, ['screen', 'dsh'])
   assert.ok(body.value.script.endsWith('screenshot-win32.py'))
   assert.ok(typeof body.value.python === 'string' && body.value.python.length > 0)
+  // 全局热键的状态也要能从这里看见（启动中/不可用都行，但字段必须在）。
+  assert.ok(typeof body.value.hotkey === 'object')
+  assert.ok(typeof body.value.hotkey.summary === 'string' && body.value.hotkey.summary.length > 0)
+  assert.equal(typeof body.value.hotkey.clients, 'number')
+})
+
+test('事件流只接受 GET，且先发 hello 帧', async () => {
+  const { routes } = mount()
+  const res = fakeRes()
+  await routes.get('/screenshot/api/events').handler(fakeReq({ method: 'GET' }), res)
+  assert.equal(res.record.status, 200)
+  assert.match(res.record.headers['content-type'], /text\/event-stream/)
+  const text = res.record.chunks.join('')
+  assert.match(text, /retry: 2000/)
+  assert.match(text, /event: hello/)
+  const dataLine = text.split('\n').find((line) => line.startsWith('data: '))
+  const hello = JSON.parse(dataLine.slice('data: '.length))
+  assert.equal(typeof hello.globalHotkey, 'boolean')
+})
+
+test('事件流的闸门拒绝时返回 403，且不写 SSE 头', async () => {
+  const { routes } = mount({ reject: true })
+  const res = fakeRes()
+  await routes.get('/screenshot/api/events').handler(fakeReq({ method: 'GET' }), res)
+  assert.equal(res.record.status, 403)
+  assert.equal(JSON.parse(res.record.body).error.code, 'forbidden')
+})
+
+test('热键收件口必须带口令', async () => {
+  const previous = process.env.DSH_SCREENSHOT_HOTKEY_TOKEN
+  process.env.DSH_SCREENSHOT_HOTKEY_TOKEN = 'test-token'
+  try {
+    const { routes } = mount()
+    const route = routes.get('/screenshot/api/hotkey')
+
+    const wrongMethod = fakeRes()
+    await route.handler(fakeReq({ method: 'GET' }), wrongMethod)
+    assert.equal(wrongMethod.record.status, 405)
+
+    const noToken = fakeRes()
+    await route.handler(fakeReq({ body: JSON.stringify({ mode: 'screen' }) }), noToken)
+    assert.equal(noToken.record.status, 403)
+
+    const wrongToken = fakeRes()
+    await route.handler(fakeReq({
+      body: JSON.stringify({ mode: 'screen' }),
+      headers: { 'x-dsh-quick-screenshot-token': 'nope' },
+    }), wrongToken)
+    assert.equal(wrongToken.record.status, 403)
+
+    const badMode = fakeRes()
+    await route.handler(fakeReq({
+      body: JSON.stringify({ mode: 'desktop' }),
+      headers: { 'x-dsh-quick-screenshot-token': 'test-token' },
+    }), badMode)
+    assert.equal(badMode.record.status, 400)
+
+    // 合法请求：先回执；没有订阅者时不会去弹浮层。
+    const accepted = fakeRes()
+    await route.handler(fakeReq({
+      body: JSON.stringify({ mode: 'screen' }),
+      headers: { 'x-dsh-quick-screenshot-token': 'test-token' },
+    }), accepted)
+    assert.equal(accepted.record.status, 202)
+    assert.equal(JSON.parse(accepted.record.body).mode, 'screen')
+  } finally {
+    if (previous === undefined) delete process.env.DSH_SCREENSHOT_HOTKEY_TOKEN
+    else process.env.DSH_SCREENSHOT_HOTKEY_TOKEN = previous
+  }
 })

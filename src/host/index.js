@@ -1,15 +1,20 @@
 /**
  * dsh-quick-screenshot · 宿主侧入口。
  *
- * 只暴露两条路由，都挂在 webServer 上、都走 DSH 自己的 Host/Origin 与鉴权闸门：
+ * 路由（都挂在 webServer 上、都走 DSH 自己的 Host/Origin 与鉴权闸门）：
  *   POST /screenshot/api/pick     在真实屏幕上框选，返回裁剪后的 { dataUrl, width, height }
  *                           body.mode = 'screen'（默认，整个桌面）| 'dsh'（只截 DSH 窗口）
  *                           用户取消时返回 { cancelled: true }（不是错误）
- *   POST /screenshot/api/diag     报告框选后端可用性（排障用，不弹浮层）
+ *   GET  /screenshot/api/events   SSE：宿主把「全局热键触发 → 抓屏结果」推给页面
+ *   POST /screenshot/api/hotkey   热键守护进程的收件口；凭共享口令鉴权，不走 Origin 闸门
+ *   POST /screenshot/api/diag     报告框选后端与全局热键的可用性（排障用，不弹浮层）
  *
  * 图像数据不落盘、不经临时文件、不进日志：Python 子进程 stdout 直出 base64，
- * 经由 HTTP 响应交给渲染层。
+ * 经由 HTTP 响应（或 SSE 事件）交给渲染层。
  */
+import { randomBytes } from 'node:crypto'
+import { createHotkeyBridge, describeHotkey } from './hotkey.js'
+import { createEventHub } from './events.js'
 import { pickRegion, diagnose, isPickMode } from './pick.js'
 
 /** 插件身份（cordis.yml 行名）。 */
@@ -20,9 +25,14 @@ export const inject = ['webServer', 'connection']
 
 const ROUTE_PICK = '/screenshot/api/pick'
 const ROUTE_DIAG = '/screenshot/api/diag'
+const ROUTE_EVENTS = '/screenshot/api/events'
+const ROUTE_HOTKEY = '/screenshot/api/hotkey'
 
 /** 请求体上限：本插件只收一个布尔开关，不需要更多。 */
 const MAX_BODY_BYTES = 64 * 1024
+
+/** 热键事件的鉴权头。口令每次加载插件时重新生成，不落盘。 */
+const HOTKEY_HEADER = 'x-dsh-quick-screenshot-token'
 
 function writeJson(res, status, body) {
   const text = JSON.stringify(body)
@@ -78,6 +88,93 @@ export function apply(ctx) {
   /** Host/Origin + 鉴权闸门：不是我们的判断，是宿主给的口径。 */
   const allowed = (req) => ctx.connection.requestRejection(req) === undefined
 
+  const hub = createEventHub()
+  ctx.effect(() => () => hub.closeAll(), 'dsh-quick-screenshot: events')
+
+  /**
+   * 热键口令：只给自家守护进程，用来区分「自家事件」和别的本地进程。
+   * 允许用环境变量钉死（自检与排障时对照用）；默认每次加载重新随机，不落盘。
+   */
+  const pinnedToken = (process.env.DSH_SCREENSHOT_HOTKEY_TOKEN ?? '').trim()
+  const hotkeyToken = pinnedToken !== '' ? pinnedToken : randomBytes(24).toString('hex')
+
+  /** 热键触发抓屏的并发闸门（pick.js 自己也有一层，这里只用来做去重与统计）。 */
+  let hotkeyBusy = false
+  const stats = { triggered: 0, dropped: 0, failed: 0 }
+
+  /**
+   * 热键命中：先告诉页面「开始截了」，抓完再推成品或错误。
+   * 抓屏放在宿主而不是页面：页面在后台可能被节流，而浮层是独立进程，不受影响。
+   */
+  async function captureFromHotkey(mode) {
+    if (hotkeyBusy) {
+      stats.dropped += 1
+      return
+    }
+    if (hub.size() === 0) {
+      // 没有页面在听：截了也没处放，别弹一个没人用的全屏浮层。
+      stats.dropped += 1
+      return
+    }
+    hotkeyBusy = true
+    stats.triggered += 1
+    hub.broadcast('hotkey', { mode })
+    try {
+      const value = await pickRegion({ mode, focusApp: true })
+      if (value.cancelled === true) {
+        hub.broadcast('hotkey-cancel', { mode })
+        return
+      }
+      hub.broadcast('capture', {
+        mode,
+        width: value.width,
+        height: value.height,
+        dataUrl: value.dataUrl,
+      })
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      // 「已有一次框选在进行中」是页面那边刚点了按钮，热键这次让位就好，别报错。
+      if (message.includes('已有一次框选在进行中')) {
+        stats.dropped += 1
+        return
+      }
+      stats.failed += 1
+      hub.broadcast('hotkey-error', { mode, message })
+    } finally {
+      hotkeyBusy = false
+    }
+  }
+
+  /** 全局热键。拿不到 origin 时退化成「只有页面级快捷键」。 */
+  let hotkeyUrl = ''
+  try {
+    hotkeyUrl = `${ctx.webServer.getOrigin()}${ROUTE_HOTKEY}`
+  } catch {
+    hotkeyUrl = ''
+  }
+  const bridge = createHotkeyBridge({
+    url: hotkeyUrl,
+    token: hotkeyToken,
+    onTrigger: (mode) => {
+      void captureFromHotkey(mode)
+    },
+    // 热键进程可能比页面晚就绪（或中途重启）：状态一变就推一次 hello，
+    // 页面据此在「自己的 keydown 兜底」和「交给宿主」之间切换。
+    onStatus: (status) => {
+      hub.broadcast('hello', { globalHotkey: status.state === 'ready', hotkey: status })
+    },
+    onLog: (line) => {
+      ctx.logger?.debug?.(`dsh-quick-screenshot: ${line}`)
+    },
+  })
+  ctx.effect(() => () => bridge.dispose(), 'dsh-quick-screenshot: hotkey')
+  if (hotkeyUrl !== '') {
+    void bridge.start()
+  } else {
+    // getOrigin 不该失败；真失败了就记一句，diag 里能看到。
+    ctx.logger?.warn?.('dsh-quick-screenshot: 拿不到 webServer origin，全局热键未启动')
+  }
+
   register(ctx, {
     kind: 'exact',
     path: ROUTE_PICK,
@@ -115,6 +212,59 @@ export function apply(ctx) {
 
   register(ctx, {
     kind: 'exact',
+    path: ROUTE_EVENTS,
+    handler: (req, res) => {
+      if (!allowed(req)) {
+        writeError(res, 403, 'forbidden', '请求被 Host/Origin 策略拒绝')
+        return
+      }
+      if (req.method !== 'GET') {
+        writeError(res, 405, 'method', '只接受 GET')
+        return
+      }
+      hub.subscribe(req, res, () => {
+        const status = bridge.status()
+        return {
+          globalHotkey: status.state === 'ready',
+          hotkey: status,
+        }
+      })
+    },
+  }, ROUTE_EVENTS)
+
+  register(ctx, {
+    kind: 'exact',
+    path: ROUTE_HOTKEY,
+    handler: async (req, res) => {
+      // 这条路由的凭证是共享口令，不是 Host/Origin：调用方是本地守护进程，没有 Origin。
+      if (req.method !== 'POST') {
+        writeError(res, 405, 'method', '只接受 POST')
+        return
+      }
+      const presented = req.headers[HOTKEY_HEADER]
+      if (typeof presented !== 'string' || presented !== hotkeyToken) {
+        writeError(res, 403, 'forbidden', '热键口令不匹配')
+        return
+      }
+      let body
+      try {
+        body = await readJsonBody(req)
+      } catch (error) {
+        writeError(res, 400, 'bad-request', error instanceof Error ? error.message : String(error))
+        return
+      }
+      if (!isPickMode(body.mode)) {
+        writeError(res, 400, 'bad-mode', 'mode 只能是 screen 或 dsh')
+        return
+      }
+      // 先回执，再去抓屏：守护进程不该等一次可能长达 5 分钟的人工框选。
+      writeJson(res, 202, { ok: true, mode: body.mode })
+      void captureFromHotkey(body.mode)
+    },
+  }, ROUTE_HOTKEY)
+
+  register(ctx, {
+    kind: 'exact',
     path: ROUTE_DIAG,
     handler: async (req, res) => {
       if (!allowed(req)) {
@@ -126,7 +276,18 @@ export function apply(ctx) {
         return
       }
       try {
-        writeJson(res, 200, { ok: true, value: await diagnose() })
+        const status = bridge.status()
+        const value = {
+          ...(await diagnose()),
+          hotkey: {
+            ...status,
+            summary: describeHotkey(status),
+            url: hotkeyUrl,
+            clients: hub.size(),
+            ...stats,
+          },
+        }
+        writeJson(res, 200, { ok: true, value })
       } catch (error) {
         writeError(res, 500, 'diag-failed', error instanceof Error ? error.message : String(error))
       }

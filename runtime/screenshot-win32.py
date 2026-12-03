@@ -6,7 +6,9 @@
     → 松手即完成，裁剪并编码 PNG，base64 走 stdout
 
 两种取景（DSH_SCREENSHOT_TARGET）：
-    screen（默认）  收起本应用窗口，抓整个桌面——用来截「别的程序」。
+    screen（默认）  收起本应用的**所有**窗口（不只是前台那个），抓整个桌面——
+                    用来截「别的程序」。DSH 自己不会出现在这张图里，
+                    所以和 dsh 模式不会重叠：一个「除 DSH 之外的屏幕」，一个「只有 DSH」。
     dsh             不收起窗口，只抓本应用自己的那个窗口（DWM 外框），
                     再把它贴到黑底全屏帧上——用来截「DSH 自己的界面」，
                     截图后让模型看着修 UI、答问题。选区被限制在窗口内。
@@ -40,6 +42,8 @@
     DSH_SCREENSHOT_HIDE=0     截图前不最小化本应用窗口
     DSH_SCREENSHOT_HIDE=dry   只报告隐藏决策（诊断用）
     DSH_SCREENSHOT_TARGET     screen（默认）| dsh，见上
+    DSH_SCREENSHOT_FOCUS=1    收场后把 DSH 抬回前台（全局热键触发时用：
+                        那时 DSH 常常在别的应用后面，截完得让用户能回来提问）
     DSH_SCREENSHOT_WINDOW     诊断用：直接指定窗口 HWND（十进制或 0x 前缀），
                         跳过「按进程祖先找窗口」。只在 target=dsh 时生效。
 
@@ -313,41 +317,56 @@ def claim_foreground(user32, kernel32, hwnd):
     return user32.GetForegroundWindow() == hwnd
 
 
-def ancestor_pids(kernel32, start=None):
-    """从当前进程向上回溯的 PID 集合（含自身）。"""
+def process_table(kernel32):
+    """{pid: (父 pid, 可执行文件名小写)}。拿不到就返回空表。"""
     snapshot = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
     if snapshot == -1:
-        return {os.getpid()}
-    parents = {}
+        return {}
+    table = {}
     try:
         entry = PROCESSENTRY32W()
         entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
         if kernel32.Process32FirstW(snapshot, ctypes.byref(entry)):
             while True:
-                parents[entry.th32ProcessID] = entry.th32ParentProcessID
+                table[entry.th32ProcessID] = (
+                    entry.th32ParentProcessID,
+                    (entry.szExeFile or "").lower(),
+                )
                 if not kernel32.Process32NextW(snapshot, ctypes.byref(entry)):
                     break
     finally:
         kernel32.CloseHandle(snapshot)
-    chain, pid = set(), (start if start is not None else os.getpid())
-    while pid and pid not in chain:
+    return table
+
+
+#: 桌面外壳：它们的窗口不是「本应用的窗口」，最小化桌面或任务栏只会闹鬼。
+SHELL_EXECUTABLES = frozenset({"explorer.exe"})
+
+
+def app_pids(kernel32, start=None):
+    """「本应用」的 PID 集合。
+
+    只认同一个可执行文件连成的那一段祖先进程：宿主（DeepSeek Harness.exe）→ Electron
+    主进程。不能拿整条祖先链说话——DSH 往往是从 explorer 或某个启动器里开起来的，
+    整条链会带上 explorer.exe，于是「收起本应用窗口」会顺手把桌面、资源管理器窗口
+    一起最小化。从外部 shell 跑自检时父进程是 shell，这里只会得到 shell 自己，
+    自然也就没有窗口可动——那正是自检想要的结果。
+    """
+    table = process_table(kernel32)
+    own = start if start is not None else os.getpid()
+    parent = table.get(own, (0, ""))[0]
+    if not parent:
+        return {own}
+    exe = table.get(parent, (0, ""))[1]
+    if exe in SHELL_EXECUTABLES or exe == "":
+        return {parent}
+
+    chain = set()
+    pid = parent
+    while pid and pid not in chain and table.get(pid, (0, ""))[1] == exe:
         chain.add(pid)
-        pid = parents.get(pid, 0)
-    return chain
-
-
-def own_foreground_window(user32, kernel32):
-    """前台窗口若属于本应用祖先进程，返回 hwnd；否则 None。"""
-    hwnd = user32.GetForegroundWindow()
-    if not hwnd:
-        return None
-    pid = wt.DWORD()
-    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-    if not pid.value or pid.value not in ancestor_pids(kernel32):
-        return None
-    if not user32.IsWindowVisible(hwnd):
-        return None
-    return hwnd
+        pid = table.get(pid, (0, ""))[0]
+    return chain or {parent}
 
 
 def load_dwm():
@@ -375,13 +394,15 @@ def window_frame(user32, dwmapi, hwnd):
     return None
 
 
-def app_window_candidates(user32, dwmapi, kernel32):
-    """本应用祖先进程名下、可见且未最小化的顶层窗口列表。"""
-    wanted = ancestor_pids(kernel32)
+def app_window_candidates(user32, dwmapi, kernel32, include_iconic=False):
+    """本应用自己的顶层窗口列表（可见、有标题、默认排除已最小化的）。"""
+    wanted = app_pids(kernel32)
     found = []
 
     def callback(hwnd, _lparam):
-        if not user32.IsWindowVisible(hwnd) or user32.IsIconic(hwnd):
+        if not user32.IsWindowVisible(hwnd):
+            return True
+        if not include_iconic and user32.IsIconic(hwnd):
             return True
         pid = wt.DWORD()
         user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
@@ -454,6 +475,35 @@ def find_app_window(user32, dwmapi, kernel32):
             sys.stderr.write(f"app window not in process ancestry; using foreground hwnd={foreground}\n")
             return (foreground, frame[0], frame[1], frame[2], frame[3])
     return None
+
+
+def focus_app_window(user32, dwmapi, kernel32):
+    """把 DSH 自己的窗口抬回前台，返回 hwnd（找不到就是 None）。
+
+    只在全局热键触发时用：那时 DSH 往往缩在别的应用后面，甚至是最小化的，
+    截完不把它抬回来，用户看不见「已放入输入框」也不知道去哪儿提问。
+    """
+    candidates = app_window_candidates(user32, dwmapi, kernel32, include_iconic=True)
+    target = None
+    foreground = user32.GetForegroundWindow()
+    for entry in candidates:
+        if entry[0] == foreground:
+            target = entry[0]
+            break
+    if target is None:
+        visible = [entry for entry in candidates if not user32.IsIconic(entry[0])]
+        pool = visible or candidates
+        if pool:
+            target = max(pool, key=lambda entry: entry[2] * entry[3])[0]
+    if target is None:
+        target = parse_window_override()
+    if target is None:
+        return None
+    if user32.IsIconic(target):
+        user32.ShowWindow(target, SW_RESTORE)
+        time.sleep(MINIMIZE_SETTLE)
+    claim_foreground(user32, kernel32, target)
+    return target
 
 
 def read_dib(gdi32, mem, bitmap, w, h):
@@ -870,16 +920,25 @@ def main():
     gy = vy if vy >= 0 else 0
 
     # screen 模式：收起自己再抓整个桌面。dsh 模式：不收起，只抓自己的窗口。
-    hide_target = None
+    hide_targets = []
     app_hwnd = None
     window_rect = None
+    focus_requested = os.environ.get("DSH_SCREENSHOT_FOCUS", "0").strip().lower() not in ("", "0", "false")
     if target_mode == "screen":
         hide_mode = os.environ.get("DSH_SCREENSHOT_HIDE", "1").strip().lower()
         if hide_mode != "0":
-            hide_target = own_foreground_window(user32, kernel32)
+            # 「截取屏幕」就该是「除 DSH 以外的屏幕」。只收前台窗口是不够的：
+            # 全局热键常常是在别的应用里按的，那时前台不是 DSH，DSH 会留在画面里，
+            # 截出来跟「截取 DSH 界面」重叠。所以按进程祖先把本应用的所有窗口都收起来。
+            hide_targets = [entry[0] for entry in app_window_candidates(user32, dwmapi, kernel32)][:8]
+            foreground = user32.GetForegroundWindow()
+            if foreground in hide_targets:
+                # 前台那个排第一：还原时把焦点还给它，顺序不跳。
+                hide_targets.remove(foreground)
+                hide_targets.insert(0, foreground)
             if hide_mode == "dry":
-                sys.stderr.write(f"hide-decision hwnd={hide_target}\n")
-                hide_target = None
+                sys.stderr.write(f"hide-decision hwnds={hide_targets}\n")
+                hide_targets = []
     else:
         found = find_app_window(user32, dwmapi, kernel32)
         if found is None:
@@ -940,8 +999,9 @@ def main():
                 piece = grab(user32, gdi32, vis[0], vis[1], pw, ph)
             raw = compose_frame(vw, vh, bytes(piece), pw, ph, vis[0] - gx, vis[1] - gy)
         else:
-            if hide_target:
-                user32.ShowWindow(hide_target, SW_MINIMIZE)
+            if hide_targets:
+                for hwnd in hide_targets:
+                    user32.ShowWindow(hwnd, SW_MINIMIZE)
                 time.sleep(MINIMIZE_SETTLE)
             raw = grab(user32, gdi32, vx, vy, vw, vh)
 
@@ -1008,13 +1068,21 @@ def main():
             except tk.TclError:
                 pass  # 回调里已经销毁了窗口
     finally:
-        # screen 模式：本窗口的最小化一直保持到浮层收场，这里才让它回来——
-        # 这就是「不再闪一下」。dsh 模式没动窗口大小，只把前台还给 DSH。
-        if hide_target:
-            user32.ShowWindow(hide_target, SW_RESTORE)
-            user32.SetForegroundWindow(hide_target)
+        # screen 模式：窗口的最小化一直保持到浮层收场，这里才让它们回来——
+        # 这就是「不再闪一下」。排在第一位的是按下热键时那个前台窗口，
+        # 焦点还给它，用户不会觉得窗口顺序被搅乱。dsh 模式没动窗口大小，只把前台还给 DSH。
+        if hide_targets:
+            for hwnd in reversed(hide_targets):
+                user32.ShowWindow(hwnd, SW_RESTORE)
+            # 还原之后再把焦点交给「原来那个」，抢前台的许可由热键守护进程预先放行。
+            claim_foreground(user32, kernel32, hide_targets[0])
+            sys.stderr.write(f"restored hwnds={hide_targets}\n")
         elif app_hwnd:
             user32.SetForegroundWindow(app_hwnd)
+        elif focus_requested:
+            # 热键在别的应用里按的：这次没有收起过自己，得主动把 DSH 抬回来。
+            target = focus_app_window(user32, dwmapi, kernel32)
+            sys.stderr.write(f"focus-requested target={target}\n")
 
     if overlay.cancelled or not overlay.done or not is_selectable(overlay.sel):
         raise SystemExit(2)
