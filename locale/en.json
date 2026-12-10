@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Quick Screenshot",
+    "description": "Press Ctrl+Alt+S to capture the whole screen (all DSH windows are hidden first), or Ctrl+Alt+Shift+S to capture only the DSH window. You can also click the camera button right of the composer and pick either mode. With the screen frozen, hover a window to select it automatically or drag your own area; release to adjust — eight handles resize, dragging inside moves, and the pixel size shows at the top-right. The bar below the selection offers ⧉ Copy (writes the image to the clipboard and exits), ✕ Cancel, and ✓ Confirm (same as Enter; Esc or right-click cancels). Confirming drops the image into the current session's composer. Both hotkeys are system-wide, so they work while DSH is in the background, minimized, or inactive."
+  }
+}
