@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { deliverScreenshot, focusComposer } from '../src/client/send.js'
+import { deliverScreenshot, focusComposer, isFrozenPhase } from '../src/client/send.js'
 
 const FILE = { name: 'capture.png', type: 'image/png' }
 
@@ -8,10 +8,19 @@ const FILE = { name: 'capture.png', type: 'image/png' }
 function fakeHost(options = {}) {
   const calls = []
   const attachments = new Map()
+  const listeners = new Set()
   const state = {
     phase: options.phase ?? 'plain',
     draft: options.draft ?? '',
     attachmentIds: options.attachmentIds ?? [],
+    ...(options.claim === undefined ? {} : { claim: options.claim }),
+  }
+  const publish = () => {
+    for (const listener of [...listeners]) listener()
+  }
+  const setPhase = (phase) => {
+    state.phase = phase
+    publish()
   }
 
   const conversation = {
@@ -28,12 +37,24 @@ function fakeHost(options = {}) {
       shell(sessionId) {
         if (options.shellMissing === true) return undefined
         return {
-          state: { getSnapshot: () => state },
+          state: {
+            getSnapshot: () => state,
+            subscribe: (listener) => {
+              listeners.add(listener)
+              return () => listeners.delete(listener)
+            },
+          },
           editor: { focus: () => calls.push(['focus']) },
           actions: {
             addAttachments(ids) {
               calls.push(['addAttachments', ...ids])
+              if (state.phase === 'adjudicating' || state.phase === 'submitting' || state.phase === 'sending') {
+                return false
+              }
               if (options.refuseAttach === true) return false
+              if (options.refuseFirst === true && calls.filter((c) => c[0] === 'addAttachments').length === 1) {
+                return false
+              }
               state.attachmentIds = [...state.attachmentIds, ...ids]
               return true
             },
@@ -44,7 +65,7 @@ function fakeHost(options = {}) {
   }
 
   const ctx = { get: (name) => (name === 'conversation' ? conversation : undefined) }
-  return { ctx, calls, state }
+  return { ctx, calls, state, setPhase }
 }
 
 test('交付：登记草稿附件 → 挂到输入框，不提交', async () => {
@@ -72,16 +93,93 @@ test('输入框已有内容也照样附加——不读也不改用户的文字',
   assert.equal(host.state.attachmentIds.length, 1)
 })
 
+test('输入框里是 / 命令（claimed）：照样放入，不当作「正在发送」', async () => {
+  const host = fakeHost({
+    phase: 'claimed',
+    draft: '/plan 帮我规划一下',
+    claim: { name: 'plan', token: '/plan' },
+  })
+  const result = await deliverScreenshot({ ctx: host.ctx, sessionId: 's1', file: FILE })
+
+  assert.equal(result.mode, 'drafted')
+  assert.equal(host.state.attachmentIds.length, 1)
+  assert.equal(host.state.draft, '/plan 帮我规划一下')
+})
+
+test('命令声明支持附件（attachments=true）时不提示', async () => {
+  const host = fakeHost({
+    phase: 'claimed',
+    draft: '/shot 说明',
+    claim: { name: 'shot', token: '/shot', attachments: true },
+  })
+  const result = await deliverScreenshot({ ctx: host.ctx, sessionId: 's1', file: FILE })
+  assert.equal(result.warning, undefined)
+})
+
+test('命令未声明支持附件：照样放入，但给一句提示', async () => {
+  const host = fakeHost({
+    phase: 'claimed',
+    draft: '/plan 帮我规划一下',
+    claim: { name: 'plan', token: '/plan' },
+  })
+  const result = await deliverScreenshot({ ctx: host.ctx, sessionId: 's1', file: FILE })
+
+  assert.equal(result.mode, 'drafted')
+  assert.match(result.warning, /\/plan/)
+  assert.match(result.warning, /未声明支持图片/)
+  assert.equal(host.state.attachmentIds.length, 1)
+})
+
+test('输入框正在发送中：先提示等待，解冻后自动放入', async () => {
+  const host = fakeHost({ phase: 'sending' })
+  let waited = 0
+  const pending = deliverScreenshot({
+    ctx: host.ctx,
+    sessionId: 's1',
+    file: FILE,
+    onWaiting: () => { waited += 1 },
+  })
+
+  await new Promise((resolve) => setTimeout(resolve, 30))
+  assert.equal(waited, 1, '应当先告诉用户要等')
+  assert.equal(host.calls.length, 0, '冻结期间不应登记附件')
+
+  host.setPhase('plain')
+  const result = await pending
+  assert.equal(result.mode, 'drafted')
+  assert.equal(host.state.attachmentIds.length, 1)
+})
+
+test('一直冻结到超时：报错并带上相位', async () => {
+  const host = fakeHost({ phase: 'submitting' })
+  await assert.rejects(
+    () => deliverScreenshot({ ctx: host.ctx, sessionId: 's1', file: FILE, timeoutMs: 200 }),
+    /一直在处理中（phase=submitting）/,
+  )
+  assert.equal(host.calls.length, 0)
+})
+
+test('首次挂载被拒（竞态）：等一拍重试成功', async () => {
+  const host = fakeHost({ refuseFirst: true })
+  const result = await deliverScreenshot({ ctx: host.ctx, sessionId: 's1', file: FILE })
+  assert.equal(result.mode, 'drafted')
+  assert.equal(host.calls.filter((call) => call[0] === 'addAttachments').length, 2)
+  assert.equal(host.state.attachmentIds.length, 1)
+})
+
 test('输入框拒绝挂载：释放附件并报错', async () => {
   const host = fakeHost({ refuseAttach: true })
   await assert.rejects(() => deliverScreenshot({ ctx: host.ctx, sessionId: 's1', file: FILE }), /拒绝了挂载/)
-  assert.deepEqual(host.calls.map((call) => call[0]), ['createDrafts', 'addAttachments', 'release'])
+  assert.deepEqual(host.calls.map((call) => call[0]), ['createDrafts', 'addAttachments', 'addAttachments', 'release'])
 })
 
-test('输入框正在发送中：拒绝介入', async () => {
-  const host = fakeHost({ phase: 'sending' })
-  await assert.rejects(() => deliverScreenshot({ ctx: host.ctx, sessionId: 's1', file: FILE }), /正在发送中/)
-  assert.equal(host.calls.length, 0)
+test('相位白名单：只有三个冻结相位算「不可挂载」', () => {
+  assert.equal(isFrozenPhase('sending'), true)
+  assert.equal(isFrozenPhase('submitting'), true)
+  assert.equal(isFrozenPhase('adjudicating'), true)
+  assert.equal(isFrozenPhase('claimed'), false)
+  assert.equal(isFrozenPhase('plain'), false)
+  assert.equal(isFrozenPhase(undefined), false)
 })
 
 test('会话未挂载输入框：给出可诊断信息', async () => {

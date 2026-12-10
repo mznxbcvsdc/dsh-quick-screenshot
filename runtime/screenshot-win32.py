@@ -50,20 +50,26 @@
 退出码：
     0  成功，stdout = 裁剪后 PNG 的 base64
     2  用户取消（Esc / 右键）
-    3  抓屏失败
+    3  抓屏失败 / 剪贴板写入失败
     4  无可用显示
     5  运行环境不可用（缺 ctypes / tkinter）
     6  dsh 模式下找不到本应用窗口
+    7  已复制到剪贴板（浮层里的「复制」，不落图）
 
 自检：python screenshot-win32.py --selftest        （不开窗口，只跑纯函数断言）
       python screenshot-win32.py --selftest-focus  （开浮层，700 ms 后报告前台归属并取消）
       python screenshot-win32.py --selftest-view out.png   （抓下用户视角的浮层画面）
       python screenshot-win32.py --selftest-window         （只报告能找到哪个应用窗口）
+      python screenshot-win32.py --selftest-hover          （不开窗，打印悬停候选与命中结果）
+      python screenshot-win32.py --selftest-copy           （写 4×4 图进剪贴板并读回校验，会覆盖剪贴板）
+      python screenshot-win32.py --selftest-ui             （开浮层：框选→缩放手柄→确认）
+      python screenshot-win32.py --selftest-ui-double      （开浮层：双击应停在可调整态、不落图）
 """
 
 import base64
 import ctypes
 import ctypes.wintypes as wt
+import math
 import os
 import struct
 import sys
@@ -87,15 +93,48 @@ KEY_PRESSED = 0x8000
 DWMWA_EXTENDED_FRAME_BOUNDS = 9
 # PrintWindow 的第二面：让窗口把内容画进我们给的 DC（含 GPU 合成的内容）。
 PW_RENDERFULLCONTENT = 2
+# 枚举「悬停可选中」的窗口时要排掉的东西。
+DWMWA_CLOAKED = 14
+GWL_EXSTYLE = -20
+WS_EX_TRANSPARENT = 0x00000020
+# 桌面外壳的窗口类：它们铺满屏幕，但不该成为框选对象。
+SHELL_WINDOW_CLASSES = frozenset({"Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"})
 
 # ---------- 交互常量 ----------
 
 MIN_SELECT = 8
 DIM_LEVEL = 0.42
 FONT = ("Microsoft YaHei UI", 13)
-FONT_HINT = ("Microsoft YaHei UI", 14)
-HINT_TEXT = "拖拽框选，松手即完成 · Esc 取消"
-HINT_TEXT_DSH = "只截 DSH 窗口：拖拽框选 · 双击整窗 · Esc 取消"
+# 确认条：轻量浮条——白底、大圆角、三项等权（图标 + 文字），没有实底主按钮。
+FONT_BAR = ("Microsoft YaHei UI", 15)
+TOOLBAR_HEIGHT = 62
+TOOLBAR_GAP = 10
+TOOLBAR_PAD_X = 12
+TOOLBAR_PAD_Y = 5
+TOOLBAR_BUTTON_PAD = 0
+TOOLBAR_BUTTON_GAP = 14
+TOOLBAR_RADIUS = 16
+ICON_SIZE = 20
+ICON_TEXT_GAP = 9
+TOOLBAR_TEXT = (("copy", "复制"), ("cancel", "取消"), ("confirm", "确认"))
+COLOR_BAR_BG = "#FFFFFF"
+COLOR_BAR_BORDER = "#EDF0F5"
+COLOR_BAR_SHADOW = "#E7EAF1"
+COLOR_BAR_TEXT = "#1B1F27"
+COLOR_BAR_HOVER = "#F2F4F8"
+# 缩放手柄：8 个（4 角 + 4 边），画在选区内侧；白底蓝边的小圆点。
+HANDLE_SIZE = 10
+HANDLE_HIT = 6
+COLOR_HANDLE = "#4FC3F7"
+COLOR_HANDLE_FILL = "#FFFFFF"
+COLOR_PILL_BG = "#111827"
+COLOR_PILL_TEXT = "#F4F7FF"
+HANDLE_CURSORS = {
+    "nw": "size_nw_se", "se": "size_nw_se", "ne": "size_ne_sw", "sw": "size_ne_sw",
+    "n": "size_ns", "s": "size_ns", "e": "size_we", "w": "size_we",
+}
+# 「复制」走的退出码：0=图、2=取消、7=已复制（宿主据此回 { copied: true }）。
+EXIT_COPIED = 7
 # 取消键轮询间隔：20 ms 够快（60 Hz 的一帧）而又几乎不占 CPU。
 ESCAPE_POLL_MS = 20
 # 最小化动画的收尾等待：IsIconic 在动画刚开始就为真，抓屏要等它真的退场。
@@ -217,6 +256,225 @@ def compose_frame(frame_w, frame_h, window_raw, window_w, window_h, offset_x, of
     return bytes(frame)
 
 
+# ---------- 选区几何（纯函数，可单测） ----------
+
+HANDLE_NAMES = ("nw", "n", "ne", "e", "se", "s", "sw", "w")
+
+
+def clamp_rect(rect, bounds):
+    """把矩形夹进 bounds（放不下时优先保住左上角）。"""
+    if rect is None or bounds is None:
+        return rect
+    width = min(rect[2] - rect[0], bounds[2] - bounds[0])
+    height = min(rect[3] - rect[1], bounds[3] - bounds[1])
+    x1 = min(max(rect[0], bounds[0]), bounds[2] - width)
+    y1 = min(max(rect[1], bounds[1]), bounds[3] - height)
+    return (x1, y1, x1 + width, y1 + height)
+
+
+def move_selection(rect, dx, dy, bounds=None):
+    """整体平移，保持尺寸不变。"""
+    if rect is None:
+        return None
+    moved = (rect[0] + int(dx), rect[1] + int(dy), rect[2] + int(dx), rect[3] + int(dy))
+    return clamp_rect(moved, bounds)
+
+
+def resize_selection(rect, handle, x, y, bounds=None):
+    """拖某个手柄：只动它对应的那一两条边，并保住最小尺寸（不翻转）。"""
+    if rect is None or handle not in HANDLE_NAMES:
+        return rect
+    x1, y1, x2, y2 = rect
+    x, y = int(x), int(y)
+    if "w" in handle:
+        x1 = min(x, x2 - MIN_SELECT)
+    if "e" in handle:
+        x2 = max(x, x1 + MIN_SELECT)
+    if "n" in handle:
+        y1 = min(y, y2 - MIN_SELECT)
+    if "s" in handle:
+        y2 = max(y, y1 + MIN_SELECT)
+    if bounds is not None:
+        x1 = max(x1, bounds[0])
+        y1 = max(y1, bounds[1])
+        x2 = min(x2, bounds[2])
+        y2 = min(y2, bounds[3])
+        if x2 - x1 < MIN_SELECT or y2 - y1 < MIN_SELECT:
+            return rect
+    return (int(x1), int(y1), int(x2), int(y2))
+
+
+def handle_rects(rect, size=HANDLE_SIZE):
+    """8 个手柄的矩形（画在选区内侧，避免被裁掉一半）。"""
+    if rect is None:
+        return []
+    x1, y1, x2, y2 = rect
+    half = size // 2
+    centers = {
+        "nw": (x1, y1), "n": ((x1 + x2) // 2, y1), "ne": (x2, y1),
+        "w": (x1, (y1 + y2) // 2), "e": (x2, (y1 + y2) // 2),
+        "sw": (x1, y2), "s": ((x1 + x2) // 2, y2), "se": (x2, y2),
+    }
+    out = []
+    for name in HANDLE_NAMES:
+        cx, cy = centers[name]
+        cx = min(max(cx, x1 + half), x2 - half)
+        cy = min(max(cy, y1 + half), y2 - half)
+        out.append((name, (cx - half, cy - half, cx + half, cy + half)))
+    return out
+
+
+def pick_handle(x, y, rect, tolerance=HANDLE_HIT):
+    """命中哪个手柄（容差放宽，鼠标不必精确压住 8 px）。"""
+    for name, (hx1, hy1, hx2, hy2) in handle_rects(rect):
+        if hx1 - tolerance <= x <= hx2 + tolerance and hy1 - tolerance <= y <= hy2 + tolerance:
+            return name
+    return None
+
+
+def rounded_rect_points(x1, y1, x2, y2, radius, steps=6):
+    """圆角矩形的多边形顶点。
+
+    Tk 的 canvas 没有圆角矩形，只能把四个角按圆弧采样成多边形；
+    半径会自动夹到不超过短边的一半，所以 pill（radius=h/2）也能直接用。
+    """
+    radius = max(0.0, min(float(radius), (x2 - x1) / 2.0, (y2 - y1) / 2.0))
+    if radius <= 0:
+        return [x1, y1, x2, y1, x2, y2, x1, y2]
+    points = []
+    corners = (
+        (x2 - radius, y1 + radius, -90.0, 0.0),
+        (x2 - radius, y2 - radius, 0.0, 90.0),
+        (x1 + radius, y2 - radius, 90.0, 180.0),
+        (x1 + radius, y1 + radius, 180.0, 270.0),
+    )
+    for cx, cy, start, end in corners:
+        for index in range(steps + 1):
+            angle = math.radians(start + (end - start) * index / steps)
+            points.append(cx + radius * math.cos(angle))
+            points.append(cy + radius * math.sin(angle))
+    return points
+
+
+def toolbar_layout(rect, screen_w, screen_h, widths, height=TOOLBAR_HEIGHT, gap=TOOLBAR_GAP,
+                   bounds=None):
+    """确认条的位置与三个按钮的矩形。
+
+    widths 是三个按钮的文字宽度（Tk 量出来传进来，纯函数才好测）。
+    默认贴在选区右下、下方放不下就翻到上方，整体夹在屏幕内；
+    bounds 是「允许选的区域」（dsh 模式的窗口），浮条不能跑到它外面——
+    整窗选中时若按默认会落到黑区里，这里改成贴进窗口内部。
+    """
+    pad = TOOLBAR_PAD_X
+    button_gap = TOOLBAR_BUTTON_GAP
+    total_w = sum(widths) + pad * 2 + button_gap * (len(widths) - 1)
+    total_w = min(total_w, screen_w)
+    x2 = rect[2]
+    x1 = x2 - total_w
+    if x1 < 0:
+        x1 = 0
+        x2 = total_w
+    y1 = rect[3] + gap
+    if y1 + height > screen_h:
+        y1 = rect[1] - gap - height
+    if bounds is not None:
+        if x1 < bounds[0]:
+            x1 = bounds[0]
+            x2 = min(bounds[2], x1 + total_w)
+        if y1 < bounds[1] or y1 + height > bounds[3]:
+            inside = rect[3] - height - gap
+            if inside >= rect[1]:
+                y1 = inside
+    y1 = min(max(0, y1), max(0, screen_h - height))
+    bar = (int(x1), int(y1), int(x2), int(y1 + height))
+    buttons = {}
+    cursor = x1 + pad
+    inner_top = y1 + TOOLBAR_PAD_Y
+    inner_bottom = y1 + height - TOOLBAR_PAD_Y
+    for index, name in enumerate(("copy", "cancel", "confirm")):
+        width = widths[index]
+        buttons[name] = (int(cursor), int(inner_top), int(cursor + width), int(inner_bottom))
+        cursor += width + button_gap
+    return {"bar": bar, "buttons": buttons}
+
+
+def hit_test_toolbar(x, y, layout):
+    """点中哪个按钮；点在条上但不在按钮里返回 'bar'，条外返回 None。"""
+    if layout is None:
+        return None
+    for name, (bx1, by1, bx2, by2) in layout["buttons"].items():
+        if bx1 <= x <= bx2 and by1 <= y <= by2:
+            return name
+    bx1, by1, bx2, by2 = layout["bar"]
+    if bx1 <= x <= bx2 and by1 <= y <= by2:
+        return "bar"
+    return None
+
+
+# ---------- 剪贴板（只有「复制」按钮会用到） ----------
+
+def dib_bytes(bgra, width, height):
+    """top-down BGRA → CF_DIB 需要的 BITMAPINFOHEADER + 底朝上像素。
+
+    倒序按行切片拼装（不是逐像素循环），2K 截图也在毫秒级。
+    """
+    header = BITMAPINFOHEADER()
+    header.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+    header.biWidth = width
+    header.biHeight = height
+    header.biPlanes = 1
+    header.biBitCount = 32
+    header.biCompression = 0
+    header.biSizeImage = width * height * 4
+    stride = width * 4
+    rows = [bytes(bgra[row * stride:(row + 1) * stride]) for row in range(height - 1, -1, -1)]
+    return ctypes.string_at(ctypes.byref(header), ctypes.sizeof(header)) + b"".join(rows)
+
+
+def copy_dib_to_clipboard(user32, kernel32, bgra, width, height):
+    """把裁剪结果写进剪贴板（CF_DIB）。失败返回 False，不抛。"""
+    payload = dib_bytes(bgra, width, height)
+    if not user32.OpenClipboard(None):
+        return False
+    try:
+        user32.EmptyClipboard()
+        handle = kernel32.GlobalAlloc(0x0042, len(payload))  # GMEM_MOVEABLE | GMEM_ZEROINIT
+        if not handle:
+            return False
+        pointer = kernel32.GlobalLock(handle)
+        if not pointer:
+            return False
+        try:
+            ctypes.memmove(pointer, payload, len(payload))
+        finally:
+            kernel32.GlobalUnlock(handle)
+        if not user32.SetClipboardData(8, handle):  # CF_DIB
+            return False
+        return True
+    finally:
+        user32.CloseClipboard()
+
+
+def clipboard_dib_size(user32, kernel32):
+    """读回剪贴板里的 DIB 尺寸，自检用；没有 DIB 返回 None。"""
+    if not user32.OpenClipboard(None):
+        return None
+    try:
+        handle = user32.GetClipboardData(8)
+        if not handle:
+            return None
+        pointer = kernel32.GlobalLock(handle)
+        if not pointer:
+            return None
+        try:
+            header = BITMAPINFOHEADER.from_address(pointer)
+            return (int(header.biWidth), int(header.biHeight))
+        finally:
+            kernel32.GlobalUnlock(handle)
+    finally:
+        user32.CloseClipboard()
+
+
 # ============================================================
 # Win32
 # ============================================================
@@ -262,6 +520,30 @@ def declare_signatures(user32, kernel32):
     user32.ShowWindow.restype = wt.BOOL
     user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
     user32.GetAsyncKeyState.restype = ctypes.c_short
+    user32.GetClassNameW.argtypes = [wt.HWND, wt.LPWSTR, ctypes.c_int]
+    user32.GetClassNameW.restype = ctypes.c_int
+    user32.GetWindowLongW.argtypes = [wt.HWND, ctypes.c_int]
+    user32.GetWindowLongW.restype = ctypes.c_long
+    user32.GetShellWindow.restype = wt.HWND
+    user32.GetCursorPos.argtypes = [ctypes.POINTER(wt.POINT)]
+    user32.GetCursorPos.restype = wt.BOOL
+    # 剪贴板：只有「复制」按钮会用到，但签名要一次声明清楚（64 位下句柄会被截断）。
+    user32.OpenClipboard.argtypes = [wt.HWND]
+    user32.OpenClipboard.restype = wt.BOOL
+    user32.EmptyClipboard.restype = wt.BOOL
+    user32.CloseClipboard.restype = wt.BOOL
+    user32.SetClipboardData.argtypes = [wt.UINT, wt.HANDLE]
+    user32.SetClipboardData.restype = wt.HANDLE
+    user32.GetClipboardData.argtypes = [wt.UINT]
+    user32.GetClipboardData.restype = wt.HANDLE
+    kernel32.GlobalAlloc.argtypes = [wt.UINT, ctypes.c_size_t]
+    kernel32.GlobalAlloc.restype = wt.HGLOBAL
+    kernel32.GlobalLock.argtypes = [wt.HGLOBAL]
+    kernel32.GlobalLock.restype = ctypes.c_void_p
+    kernel32.GlobalUnlock.argtypes = [wt.HGLOBAL]
+    kernel32.GlobalUnlock.restype = wt.BOOL
+    kernel32.GlobalSize.argtypes = [wt.HGLOBAL]
+    kernel32.GlobalSize.restype = ctypes.c_size_t
     kernel32.GetCurrentThreadId.restype = wt.DWORD
 
 
@@ -444,6 +726,81 @@ def window_title(user32, hwnd):
     return buffer.value
 
 
+def window_class_name(user32, hwnd):
+    buffer = ctypes.create_unicode_buffer(256)
+    user32.GetClassNameW(hwnd, buffer, 256)
+    return buffer.value
+
+
+def window_is_cloaked(dwmapi, hwnd):
+    """DWM 屏蔽的窗口（UWP 的隐藏页、被虚拟桌面藏起来的窗口）不该被悬停选中。"""
+    if dwmapi is None:
+        return False
+    cloaked = ctypes.c_int(0)
+    try:
+        if dwmapi.DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, ctypes.byref(cloaked),
+                                        ctypes.sizeof(cloaked)) == 0:
+            return cloaked.value != 0
+    except Exception:  # noqa: BLE001 - 老系统没有这个属性
+        return False
+    return False
+
+
+def collect_windows(user32, dwmapi, gx, gy, width, height, limit=64):
+    """冻结帧对应的顶层窗口清单：[(hwnd, 浮层坐标矩形, 标题)]，z 序，顶层在前。
+
+    必须在抓帧之后、显示浮层之前调用：那时光标下的窗口就是帧里的窗口，
+    而且浮层自己还不存在（否则全屏浮层会挡住所有命中）。
+    """
+    shell_hwnd = user32.GetShellWindow()
+    found = []
+
+    def callback(hwnd, _lparam):
+        if len(found) >= limit:
+            return True
+        if shell_hwnd and hwnd == shell_hwnd:
+            return True
+        if not user32.IsWindowVisible(hwnd) or user32.IsIconic(hwnd):
+            return True
+        if user32.GetWindowTextLengthW(hwnd) <= 0:
+            return True
+        if user32.GetWindowLongW(hwnd, GWL_EXSTYLE) & WS_EX_TRANSPARENT:
+            return True  # 点穿窗口（悬浮 HUD 之类）不该被选中
+        if window_class_name(user32, hwnd) in SHELL_WINDOW_CLASSES:
+            return True
+        if window_is_cloaked(dwmapi, hwnd):
+            return True
+        frame = window_frame(user32, dwmapi, hwnd)
+        if frame is None:
+            return True
+        rect = intersect_rect(
+            (frame[0] - gx, frame[1] - gy, frame[0] - gx + frame[2], frame[1] - gy + frame[3]),
+            (0, 0, width, height))
+        if rect is None:
+            return True
+        if (rect[2] - rect[0]) < 16 or (rect[3] - rect[1]) < 16:
+            return True
+        found.append((hwnd, rect, window_title(user32, hwnd)))
+        return True
+
+    try:
+        user32.EnumWindows(ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)(callback), 0)
+    except Exception as error:  # noqa: BLE001
+        sys.stderr.write(f"EnumWindows failed: {error}\n")
+    return found
+
+
+def pick_window_at(windows, x, y):
+    """按 z 序返回第一个包含 (x, y) 的窗口：(矩形, 标题) 或 None。
+
+    纯函数：给一串 ((hwnd, rect, title), ...) 就能算，自检不开窗也能测。
+    """
+    for _hwnd, rect, title in windows:
+        if rect[0] <= x < rect[2] and rect[1] <= y < rect[3]:
+            return (rect, title)
+    return None
+
+
 def find_app_window(user32, dwmapi, kernel32):
     """挑出「DSH 自己的窗口」。
 
@@ -582,36 +939,59 @@ def grab_window(user32, gdi32, hwnd, w, h):
 # ============================================================
 
 class ScreenshotOverlay:
-    """全屏置顶浮层：压暗底图 + 选区内还原原色，松手即完成。
+    """全屏置顶浮层：压暗底图 + 悬停/拖拽选区 + 确认条（复制 / 取消 / 确认）。
 
     窗口显示之前就把冻结帧交给 set_frames()——浮层一露面就是成品画面，没有待命黑底。
     bounds 是「允许选的区域」（浮层坐标）；dsh 模式把它限死在应用窗口内，
-    screen 模式不设限。双击在 dsh 模式下直接整窗。
+    screen 模式不设限，并额外拿到一份窗口清单用于悬停自动框选。
+
+    交互（双击一律不落图）：
+        idle      移动鼠标 → hover；按下拖动 → dragging
+        hover     停在窗口上出框；移到桌面消失；单击 = 选中该窗口进 adjust；双击同左
+        dragging  松手且选区可用 → adjust；不足 8×8 → 回 idle（或单击行为）
+        adjust    可拖手柄缩放、拖选区内部平移；确认/Enter 才落图
     """
 
-    def __init__(self, root, w, h, user32, kernel32, hint=HINT_TEXT, bounds=None):
+    def __init__(self, root, w, h, user32, kernel32, bounds=None, windows=()):
         import tkinter as tk
+        from tkinter import font as tkfont
+
         self.tk = tk
         self.root = root
         self.user32 = user32
         self.kernel32 = kernel32
         self.w, self.h = w, h
         self.bounds = bounds
+        self.windows = list(windows)
         self.sel = None
+        self.hover = None
+        self.state = "idle"
         self.drag_from = None
+        self.drag_kind = None
+        self.drag_origin = None
+        self.press_hover = None
         self.done = False
         self.cancelled = False
+        self.copied = False
+        self.toolbar = None
         self._hole_photo = None
         self._dim_photo = None
-        # 冻结帧的「原色源」：set_frames() 之前是 None，此时 reveal 不做还原。
         self._dim_source = None
-        # None 表示还没读过物理键状态：浮层出现前就按住的 Esc 不算这一次取消。
         self._escape_down = None
+        self._handle_items = []
+        self._toolbar_items = []
+        self._toolbar_buttons = {}
+        self._hovered_button = None
+        self._bar_font = tkfont.Font(family=FONT_BAR[0], size=FONT_BAR[1])
+        self._label_widths = [self._bar_font.measure(label) for _name, label in TOOLBAR_TEXT]
+        # 每个按钮：左右各 16 内边距 + 18 图标 + 9 间距 + 文字
+        self._bar_widths = [TOOLBAR_BUTTON_PAD * 2 + ICON_SIZE + ICON_TEXT_GAP + label
+                            for label in self._label_widths]
 
         self.canvas = tk.Canvas(root, width=w, height=h, highlightthickness=0, bd=0,
                                 bg="black", cursor="crosshair")
         self.canvas.pack(fill="both", expand=True)
-        # 三个图层：底图＝整屏压暗；亮块＝选区内的原色裁剪；顶部一行操作提示。
+        # 图层：底图＝整屏压暗；亮块＝选区内的原色裁剪。
         self.base = self.canvas.create_image(0, 0, anchor="nw")
         self.hole = self.canvas.create_image(0, 0, anchor="nw")
         # dsh 模式：给可截范围描一圈虚线，否则深色主题下窗口和纯黑背景分不开。
@@ -620,36 +1000,37 @@ class ScreenshotOverlay:
             self.frame = self.canvas.create_rectangle(
                 bounds[0], bounds[1], bounds[2], bounds[3],
                 outline="#4FC3F7", width=2, dash=(6, 4))
-        hint_y = 46
-        if bounds is not None:
-            hint_y = min(bounds[1] + 46, max(bounds[1] + 18, bounds[3] - 18))
-        # 提示文字垫一块深色底：截的是亮色界面时，纯白文字会直接看不见。
-        self.hint_bg = self.canvas.create_rectangle(0, 0, 0, 0, fill="#0B1017", outline="")
-        self.hint = self.canvas.create_text(w // 2, hint_y, text=hint, fill="#F2F7FF", font=FONT_HINT)
-        self.hint_laid_out = False
 
         self.sel_box = self.canvas.create_rectangle(0, 0, 0, 0, outline="#4FC3F7", width=2)
-        self.size_bg = self.canvas.create_rectangle(0, 0, 0, 0, fill="#0B1017", outline="")
-        self.size_label = self.canvas.create_text(0, 0, text="", anchor="se", fill="#EAF4FF", font=FONT)
+        # 尺寸角标：深色药丸，按文字实际宽度在 draw_selection 里重建。
+        self.size_bg = None
+        self.size_label = self.canvas.create_text(0, 0, text="", anchor="ne", fill=COLOR_PILL_TEXT, font=FONT)
         self._hide_chrome()
 
+        self.canvas.bind("<Motion>", self.on_motion)
+        self.canvas.bind("<Leave>", self.on_leave)
         self.canvas.bind("<Button-1>", self.on_press)
-        self.canvas.bind("<B1-Motion>", self.on_move)
+        self.canvas.bind("<B1-Motion>", self.on_drag)
         self.canvas.bind("<ButtonRelease-1>", self.on_release)
-        # 双击＝整块（dsh 模式下就是整窗）；screen 模式没有 bounds，双击照常框选。
+        # 双击＝进入确认（可调整）流程，不落图。
         self.canvas.bind("<Double-Button-1>", self.on_double)
         # 右键取消：保留（鼠标不依赖键盘焦点）。
         self.canvas.bind("<Button-3>", self.cancel)
-        # Esc 取消：只绑 all（对任意控件焦点都触发，且一次事件只跑一次回调——
-        # 同时绑 widget/toplevel/all 会在销毁窗口后继续派发，报 command 已失效）。
+        # Esc 取消 / Enter 确认：只绑 all（对任意控件焦点都触发，且一次事件只跑一次回调）。
         # 抢不到焦点时另由 _poll_escape 兜底。
         root.bind_all("<Escape>", self.cancel)
+        root.bind_all("<Return>", self.on_enter)
 
     # ---- 视觉 ----
 
     def _hide_chrome(self):
-        for item in (self.sel_box, self.size_bg, self.size_label):
+        for item in (self.sel_box, self.size_label):
             self.canvas.itemconfigure(item, state="hidden")
+        if self.size_bg is not None:
+            self.canvas.delete(self.size_bg)
+            self.size_bg = None
+        self._clear_handles()
+        self._clear_toolbar()
 
     def set_frames(self, dim_photo, bright_photo):
         """冻结帧就位。调用方保证：这一句之后才让窗口显示。"""
@@ -660,20 +1041,16 @@ class ScreenshotOverlay:
         self.canvas.itemconfigure(self.base, image=dim_photo)
 
     def _raise_chrome(self):
-        """提示文字与窗口描边永远在亮块之上，别被选区盖住。"""
+        """描边与角标永远在亮块之上，别被选区盖住。"""
         if self.frame is not None:
             self.canvas.tag_raise(self.frame)
-        self.canvas.tag_raise(self.hint_bg)
-        self.canvas.tag_raise(self.hint)
-
-    def layout_hint(self):
-        """按文字实际宽度给提示垫底；窗口映射之后调用才量得准。"""
-        box = self.canvas.bbox(self.hint)
-        if box is None:
-            return
-        self.canvas.coords(self.hint_bg, box[0] - 12, box[1] - 5, box[2] + 12, box[3] + 5)
-        self.hint_laid_out = True
-        self._raise_chrome()
+        for item in self._handle_items:
+            self.canvas.tag_raise(item)
+        for item in self._toolbar_items:
+            self.canvas.tag_raise(item)
+        if self.size_bg is not None:
+            self.canvas.tag_raise(self.size_bg)
+        self.canvas.tag_raise(self.size_label)
 
     def reveal(self, rect):
         """选区内恢复原色：底图是压暗版，这里贴一块原图裁剪。"""
@@ -704,15 +1081,127 @@ class ScreenshotOverlay:
         x1, y1, x2, y2 = rect
         self.canvas.coords(self.sel_box, x1, y1, x2, y2)
         self.canvas.itemconfigure(self.sel_box, state="normal")
-        self.canvas.coords(self.size_label, min(self.w - 8, x2 - 6), min(self.h - 8, y2 - 6))
+        # 尺寸角标放右上角：确认条默认在右下方，两边不打架（整窗选中时条会贴进窗口内部）。
+        self.canvas.coords(self.size_label, min(self.w - 10, x2 - 10), max(6, y1 + 10))
         self.canvas.itemconfigure(self.size_label, text=f"{x2 - x1} × {y2 - y1}", state="normal")
         box = self.canvas.bbox(self.size_label)
         if box is not None:
-            self.canvas.coords(self.size_bg, box[0] - 7, box[1] - 3, box[2] + 7, box[3] + 3)
-            self.canvas.itemconfigure(self.size_bg, state="normal")
-            self.canvas.tag_raise(self.size_label)
+            # 药丸底：圆角半径取高度的一半，跟着文字宽度走。
+            if self.size_bg is not None:
+                self.canvas.delete(self.size_bg)
+            height = (box[3] - box[1]) + 10
+            self.size_bg = self.canvas.create_polygon(
+                rounded_rect_points(box[0] - 9, box[1] - 5, box[2] + 9, box[1] - 5 + height,
+                                    height / 2),
+                fill=COLOR_PILL_BG, outline="")
         self.canvas.tag_raise(self.sel_box)
         self._raise_chrome()
+
+    def _clear_handles(self):
+        for item in self._handle_items:
+            self.canvas.delete(item)
+        self._handle_items = []
+
+    def _show_handles(self):
+        self._clear_handles()
+        for _name, rect in handle_rects(self.sel):
+            item = self.canvas.create_oval(
+                rect[0], rect[1], rect[2], rect[3],
+                outline=COLOR_HANDLE, fill=COLOR_HANDLE_FILL, width=2)
+            self._handle_items.append(item)
+        self._raise_chrome()
+
+    def _clear_toolbar(self):
+        for item in self._toolbar_items:
+            self.canvas.delete(item)
+        self._toolbar_items = []
+        self._toolbar_buttons = {}
+        self.toolbar = None
+        self._hovered_button = None
+
+    def _round_rect(self, rect, radius, **options):
+        item = self.canvas.create_polygon(
+            rounded_rect_points(rect[0], rect[1], rect[2], rect[3], radius), **options)
+        self._toolbar_items.append(item)
+        return item
+
+    def _draw_icon(self, name, left, center_y, color):
+        """三条细线图标，全部用 canvas 图元画——比字形干净，也不依赖字体里有没有符号。
+
+        复制＝两张错开的圆角框；取消＝一个 ×；确认＝一个对勾。
+        """
+        size = ICON_SIZE
+        top = center_y - size // 2
+        width = 1.7
+        items = []
+        if name == "copy":
+            # 后一张框先画（只有描边），前一张框填白把它盖住一截——就是常见的「两张纸」。
+            items.append(self.canvas.create_polygon(
+                rounded_rect_points(left + size * 0.42, top + 1,
+                                    left + size - 1, top + size - 5, 3),
+                fill="", outline=color, width=width))
+            items.append(self.canvas.create_polygon(
+                rounded_rect_points(left + 1, top + size * 0.28,
+                                    left + size * 0.58 + 1, top + size - 1, 3),
+                fill=COLOR_BAR_BG, outline=color, width=width))
+        elif name == "cancel":
+            items.append(self.canvas.create_line(
+                left + 3, top + 3, left + size - 3, top + size - 3,
+                fill=color, width=width, capstyle="round"))
+            items.append(self.canvas.create_line(
+                left + size - 3, top + 3, left + 3, top + size - 3,
+                fill=color, width=width, capstyle="round"))
+        else:
+            items.append(self.canvas.create_line(
+                left + 2.5, top + size * 0.55, left + size * 0.42, top + size - 4,
+                left + size - 2, top + 3,
+                fill=color, width=width + 0.5, capstyle="round", joinstyle="round"))
+        for item in items:
+            self.canvas.itemconfigure(item, tags=("toolbar-icon",))
+        return items
+
+    def _draw_toolbar(self):
+        self._clear_toolbar()
+        if self.sel is None:
+            return
+        layout = toolbar_layout(self.sel, self.w, self.h, self._bar_widths, bounds=self.bounds)
+        self.toolbar = layout
+        x1, y1, x2, y2 = layout["bar"]
+        # 一层很轻的“投影”：比浮条大 1px、往下错 2px。Tk 没有 alpha，
+        # 这层浅灰在深色压暗背景上只露出底部一条边，刚好像投影。
+        shadow = self.canvas.create_polygon(
+            rounded_rect_points(x1 - 1, y1 + 2, x2 + 1, y2 + 4, TOOLBAR_RADIUS + 1),
+            fill=COLOR_BAR_SHADOW, outline="")
+        self._toolbar_items.append(shadow)
+        self._round_rect((x1, y1, x2, y2), TOOLBAR_RADIUS,
+                         fill=COLOR_BAR_BG, outline=COLOR_BAR_BORDER, width=1)
+        for index, (name, label) in enumerate(TOOLBAR_TEXT):
+            rect = layout["buttons"][name]
+            # 悬停底比点击区大一圈：按钮本身不留内边距（浮条才窄），高亮才有呼吸。
+            bg = self._round_rect(
+                (rect[0] - 6, rect[1] - 4, rect[2] + 6, rect[3] + 4), 10,
+                fill=COLOR_BAR_BG, outline="")
+            center_y = (rect[1] + rect[3]) // 2
+            icon_left = rect[0] + TOOLBAR_BUTTON_PAD
+            icons = self._draw_icon(name, icon_left, center_y, COLOR_BAR_TEXT)
+            text = self.canvas.create_text(
+                icon_left + ICON_SIZE + ICON_TEXT_GAP, center_y, text=label,
+                anchor="w", fill=COLOR_BAR_TEXT, font=FONT_BAR)
+            self._toolbar_items.extend(icons)
+            self._toolbar_items.append(text)
+            self._toolbar_buttons[name] = (bg, icons, text)
+        self._raise_chrome()
+
+    def _set_toolbar_hover(self, name):
+        if name == self._hovered_button:
+            return
+        self._hovered_button = name
+        for button_name, (item, icons, _text) in self._toolbar_buttons.items():
+            fill = COLOR_BAR_HOVER if button_name == name else COLOR_BAR_BG
+            self.canvas.itemconfigure(item, fill=fill)
+            # 「复制」前面那张框是实底（用来盖住后面那张的线），底色得跟着走。
+            if button_name == "copy" and len(icons) > 1:
+                self.canvas.itemconfigure(icons[1], fill=fill)
 
     # ---- 键盘 ----
 
@@ -743,17 +1232,6 @@ class ScreenshotOverlay:
 
     # ---- 交互 ----
 
-    def on_press(self, event):
-        x, y = event.x, event.y
-        # 起点落在窗口外时夹到最近的边上：否则从黑区起手拖拽毫无反应，像坏了。
-        if self.bounds is not None:
-            x = min(max(x, self.bounds[0]), self.bounds[2] - 1)
-            y = min(max(y, self.bounds[1]), self.bounds[3] - 1)
-        self.drag_from = (x, y)
-        self.sel = None
-        self.reveal(None)
-        self._hide_chrome()
-
     def clamp(self, rect):
         """把选区夹进允许范围（dsh 模式下就是窗口矩形）。"""
         if rect is None:
@@ -762,46 +1240,190 @@ class ScreenshotOverlay:
             return rect
         return intersect_rect(rect, self.bounds)
 
-    def on_move(self, event):
-        if self.drag_from is None:
+    @staticmethod
+    def _inside(rect, x, y):
+        return rect is not None and rect[0] <= x < rect[2] and rect[1] <= y < rect[3]
+
+    def on_motion(self, event):
+        if self.done or self.cancelled:
             return
-        self.sel = self.clamp(norm_rect(self.drag_from[0], self.drag_from[1], event.x, event.y))
-        self.reveal(self.sel)
-        if self.sel is None:
-            self._hide_chrome()
+        x, y = event.x, event.y
+        if self.state == "adjust":
+            name = hit_test_toolbar(x, y, self.toolbar)
+            self._set_toolbar_hover(name if name in ("copy", "cancel", "confirm") else None)
+            if name in ("copy", "cancel", "confirm"):
+                self.canvas.configure(cursor="hand2")
+                return
+            handle = pick_handle(x, y, self.sel)
+            if handle is not None:
+                self.canvas.configure(cursor=HANDLE_CURSORS.get(handle, "sizing"))
+            elif self._inside(self.sel, x, y):
+                self.canvas.configure(cursor="fleur")
+            else:
+                self.canvas.configure(cursor="crosshair")
             return
-        self.draw_selection(self.sel)
+        if self.drag_from is not None:
+            return
+        if self.bounds is not None or not self.windows:
+            return
+        hit = pick_window_at(self.windows, x, y)
+        if hit is None:
+            if self.state == "hover":
+                self._clear_hover()
+            return
+        rect, _title = hit
+        if self.state == "hover" and self.hover is not None and self.hover[0] == rect:
+            return
+        self.hover = hit
+        self.state = "hover"
+        self.sel = rect
+        self.reveal(rect)
+        self.draw_selection(rect)
+
+    def on_leave(self, _event):
+        if self.state == "hover" and self.drag_from is None:
+            self._clear_hover()
+
+    def _clear_hover(self):
+        self.hover = None
+        self.state = "idle"
+        self.sel = None
+        self.reveal(None)
+        self._hide_chrome()
+
+    def on_press(self, event):
+        if self.done or self.cancelled:
+            return
+        x, y = event.x, event.y
+        if self.state == "adjust":
+            name = hit_test_toolbar(x, y, self.toolbar)
+            if name in ("copy", "cancel", "confirm"):
+                self._activate(name)
+                return
+            if name == "bar":
+                return
+            handle = pick_handle(x, y, self.sel)
+            if handle is not None:
+                self.drag_kind = handle
+                self.drag_origin = (x, y, self.sel)
+                return
+            if self._inside(self.sel, x, y):
+                self.drag_kind = "move"
+                self.drag_origin = (x, y, self.sel)
+                return
+
+        # 开始一次新的拖拽：悬停状态先记住它，松手时若没拖动就当「单击选中」。
+        self.press_hover = self.hover
+        self.state = "dragging"
+        self.drag_kind = None
+        self.drag_origin = None
+        self.hover = None
+        self._clear_toolbar()
+        self._clear_handles()
+        if self.bounds is not None:
+            x = min(max(x, self.bounds[0]), self.bounds[2] - 1)
+            y = min(max(y, self.bounds[1]), self.bounds[3] - 1)
+        self.drag_from = (x, y)
+        self.sel = None
+        self.reveal(None)
+        self._hide_chrome()
+
+    def on_drag(self, event):
+        if self.done or self.cancelled:
+            return
+        if self.state == "dragging" and self.drag_from is not None:
+            self.sel = self.clamp(norm_rect(self.drag_from[0], self.drag_from[1], event.x, event.y))
+            self.reveal(self.sel)
+            if self.sel is None:
+                self._hide_chrome()
+                return
+            self.draw_selection(self.sel)
+            return
+        if self.state == "adjust" and self.drag_kind is not None and self.drag_origin is not None:
+            x0, y0, origin = self.drag_origin
+            area = self.bounds if self.bounds is not None else (0, 0, self.w, self.h)
+            if self.drag_kind == "move":
+                self.sel = move_selection(origin, event.x - x0, event.y - y0, area)
+            else:
+                self.sel = resize_selection(origin, self.drag_kind, event.x, event.y, area)
+            self.reveal(self.sel)
+            self.draw_selection(self.sel)
+            self._show_handles()
+            self._draw_toolbar()
+            return
 
     def on_release(self, event):
-        if self.drag_from is None:
+        if self.done or self.cancelled:
             return
-        self.drag_from = None
-        self.sel = self.clamp(self.sel)
-        if not is_selectable(self.sel):
-            # 误触：清掉选区，留在框选态等下一次拖拽。
-            self.sel = None
-            self.reveal(None)
-            self._hide_chrome()
+        if self.state == "dragging":
+            self.drag_from = None
+            rect = self.clamp(self.sel)
+            if is_selectable(rect):
+                self._enter_adjust(rect)
+            elif self.press_hover is not None:
+                # 单击（没有拖动）＝选中悬停的那个窗口
+                self._enter_adjust(self.press_hover[0])
+            else:
+                self._clear_hover()
+            self.press_hover = None
             return
-        # 松手即完成——这是「无编辑」版本的全部交互。
-        self.finish()
+        if self.state == "adjust":
+            self.drag_kind = None
+            self.drag_origin = None
+            if not is_selectable(self.sel):
+                self._clear_hover()
 
     def on_double(self, _event):
-        """双击：直接选整块。dsh 模式下 bounds 就是窗口，等于「整窗截图」。"""
-        if self.bounds is None or self.done or self.cancelled:
+        """双击只进确认流程，不落图。"""
+        if self.done or self.cancelled or self.state == "adjust":
             return
-        self.drag_from = None
-        self.sel = self.bounds
-        self.reveal(self.sel)
-        self.draw_selection(self.sel)
-        self.finish()
+        if self.hover is not None:
+            self._enter_adjust(self.hover[0])
+            return
+        if self.bounds is not None:
+            self._enter_adjust(self.bounds)
 
-    def finish(self):
+    def on_enter(self, _event=None):
+        if self.state == "adjust":
+            self.confirm()
+
+    def _enter_adjust(self, rect):
+        if not is_selectable(rect):
+            return
+        self.state = "adjust"
+        self.sel = rect
+        self.hover = None
+        self.press_hover = None
+        self.reveal(rect)
+        self.draw_selection(rect)
+        self._show_handles()
+        self._draw_toolbar()
+        self.canvas.configure(cursor="fleur")
+
+    def _activate(self, name):
+        if name == "confirm":
+            self.confirm()
+        elif name == "cancel":
+            self.cancel()
+        elif name == "copy":
+            self.copy()
+
+    def confirm(self, *_event):
         if self.done or self.cancelled:
             return
         if not is_selectable(self.sel):
             return
         self.done = True
+        self.root.destroy()
+
+    def copy(self, *_event):
+        """复制选区并收场：不落图，由 main() 写剪贴板。"""
+        if self.done or self.cancelled:
+            return
+        if not is_selectable(self.sel):
+            return
+        self.done = True
+        self.copied = True
         self.root.destroy()
 
     def cancel(self, *_event):
@@ -810,11 +1432,6 @@ class ScreenshotOverlay:
             return
         self.cancelled = True
         self.root.destroy()
-
-
-# ============================================================
-# 入口
-# ============================================================
 
 def selftest():
     """纯函数自检：不开窗口。"""
@@ -859,6 +1476,78 @@ def selftest():
     assert len(body) == 2 * (1 + 2 * 3), len(body)
     assert body[1:4] == bytes([50, 100, 200]), body[1:4]
 
+    # ---- 悬停命中：按 z 序取第一个包含该点的窗口 ----
+    windows = [
+        (11, (100, 100, 300, 300), "top"),
+        (22, (0, 0, 500, 500), "behind"),
+    ]
+    assert pick_window_at(windows, 150, 150) == ((100, 100, 300, 300), "top")
+    assert pick_window_at(windows, 350, 350) == ((0, 0, 500, 500), "behind")
+    assert pick_window_at(windows, 600, 600) is None
+    assert pick_window_at([], 0, 0) is None
+    assert pick_window_at([(1, (10, 10, 20, 20), "x")], 10, 10) == ((10, 10, 20, 20), "x")
+    assert pick_window_at([(1, (10, 10, 20, 20), "x")], 20, 20) is None, "右下角是开区间"
+
+    # ---- 确认条：位置、翻转、按钮命中 ----
+    widths = [60, 60, 60]
+    layout = toolbar_layout((400, 300, 800, 600), 1200, 900, widths)
+    assert layout["bar"][3] - layout["bar"][1] == TOOLBAR_HEIGHT
+    assert layout["bar"][1] >= 600, "默认在选区下方"
+    assert layout["bar"][2] == 800, "右对齐选区右边缘"
+    copy_rect = layout["buttons"]["copy"]
+    confirm_rect = layout["buttons"]["confirm"]
+    assert hit_test_toolbar((copy_rect[0] + copy_rect[2]) // 2,
+                            (copy_rect[1] + copy_rect[3]) // 2, layout) == "copy"
+    assert hit_test_toolbar((confirm_rect[0] + confirm_rect[2]) // 2,
+                            (confirm_rect[1] + confirm_rect[3]) // 2, layout) == "confirm"
+    assert hit_test_toolbar(0, 0, layout) is None
+    assert hit_test_toolbar(layout["bar"][0] + 1, layout["bar"][1] + 1, layout) == "bar"
+
+    near_bottom = toolbar_layout((400, 800, 800, 895), 1200, 900, widths)
+    assert near_bottom["bar"][3] <= 800, "下方放不下时翻到选区上方"
+    edge = toolbar_layout((1150, 300, 1190, 320), 1200, 900, widths)
+    assert edge["bar"][0] >= 0 and edge["bar"][2] <= 1200, "整体夹在屏幕内"
+
+    # ---- 圆角：采样点落在框内、半径为 0 时退化成直角 ----
+    points = rounded_rect_points(0, 0, 100, 40, 10)
+    assert len(points) % 2 == 0
+    xs, ys = points[0::2], points[1::2]
+    assert min(xs) >= 0 and max(xs) <= 100, (min(xs), max(xs))
+    assert min(ys) >= 0 and max(ys) <= 40, (min(ys), max(ys))
+    assert len(rounded_rect_points(0, 0, 100, 40, 0)) == 8, "半径 0 退化成矩形"
+    assert len(rounded_rect_points(0, 0, 100, 40, 999)) > 8, "过大的半径被夹住"
+
+    # ---- 允许区域：dsh 模式整窗选中时，浮条不能跑到窗口外 ----
+    window = (100, 100, 900, 700)
+    inside = toolbar_layout(window, 1200, 900, widths, bounds=window)
+    assert inside["bar"][1] >= window[1] and inside["bar"][3] <= window[3], inside["bar"]
+    assert inside["bar"][0] >= window[0] and inside["bar"][2] <= window[2], inside["bar"]
+
+    # ---- 手柄与缩放/平移 ----
+    rect = (100, 100, 300, 300)
+    assert len(handle_rects(rect)) == 8
+    assert pick_handle(100, 100, rect) == "nw"
+    assert pick_handle(300, 300, rect) == "se"
+    assert pick_handle(200, 100, rect) == "n", "上边中点命中 n"
+    assert pick_handle(500, 500, rect) is None
+    assert resize_selection(rect, "e", 400, 0) == (100, 100, 400, 300)
+    assert resize_selection(rect, "se", 400, 500) == (100, 100, 400, 500)
+    assert resize_selection(rect, "w", 150, 0) == (150, 100, 300, 300)
+    tiny = resize_selection(rect, "e", 101, 0)
+    assert tiny[2] - tiny[0] >= MIN_SELECT, "缩放不会小于最小尺寸"
+    assert resize_selection(rect, "nw", 500, 500) == (292, 292, 300, 300), "反向拖被挡住、不翻转"
+    assert move_selection(rect, 50, 60) == (150, 160, 350, 360)
+    assert move_selection(rect, -500, 0, (0, 0, 1000, 1000)) == (0, 100, 200, 300), "平移不越界"
+    assert move_selection(rect, 5000, 0, (0, 0, 320, 400)) == (120, 100, 320, 300)
+    assert clamp_rect((0, 0, 50, 50), (10, 10, 100, 100)) == (10, 10, 60, 60)
+
+    # ---- 剪贴板 DIB 头 ----
+    dib = dib_bytes(bytes([1, 2, 3, 255] * 4), 2, 2)
+    assert len(dib) == ctypes.sizeof(BITMAPINFOHEADER) + 16
+    header = BITMAPINFOHEADER.from_buffer_copy(dib[:ctypes.sizeof(BITMAPINFOHEADER)])
+    assert (header.biWidth, header.biHeight) == (2, 2)
+    assert header.biBitCount == 32
+
     print("selftest ok")
 
 
@@ -877,6 +1566,9 @@ def main():
         return
     if "--selftest-cancel" in sys.argv:
         raise SystemExit(2)
+    if "--selftest-copied" in sys.argv:
+        # 只验证「复制」这条退出码协议，不碰剪贴板。
+        raise SystemExit(EXIT_COPIED)
 
     target_mode = os.environ.get("DSH_SCREENSHOT_TARGET", "screen").strip().lower()
     if target_mode not in ("screen", "dsh"):
@@ -918,6 +1610,25 @@ def main():
     # 只能贴在主屏左上角（已知限制）。先把这个原点算出来，后面所有换算都用它。
     gx = vx if vx >= 0 else 0
     gy = vy if vy >= 0 else 0
+
+    if "--selftest-hover" in sys.argv:
+        # 不开窗：打印悬停候选与几个命中结果，用来在真实桌面上核对清单。
+        candidates = collect_windows(user32, dwmapi, gx, gy, vw, vh)
+        print(f"windows={len(candidates)}")
+        for hwnd, rect, title in candidates:
+            print(f"  hwnd={hwnd} rect={rect} title={title!r}")
+        for label, (px, py) in (("desktop", (gx + vw - 2, gy + vh - 2)),):
+            hit = pick_window_at(candidates, px - gx, py - gy)
+            print(f"pick {label} ({px},{py}) -> {hit!r}")
+        return
+
+    if "--selftest-copy" in sys.argv:
+        # 真实写一次剪贴板再读回（会覆盖当前剪贴板内容）。
+        sample = bytes([10, 20, 30, 255] * 16)  # 4x4 纯色
+        ok = copy_dib_to_clipboard(user32, kernel32, sample, 4, 4)
+        size = clipboard_dib_size(user32, kernel32)
+        sys.stderr.write(f"copy={ok} size={size}\n")
+        raise SystemExit(0 if ok and size == (4, 4) else 8)
 
     # screen 模式：收起自己再抓整个桌面。dsh 模式：不收起，只抓自己的窗口。
     hide_targets = []
@@ -974,9 +1685,7 @@ def main():
     if window_rect is not None:
         bounds = (window_rect[0] - gx, window_rect[1] - gy,
                   window_rect[2] - gx, window_rect[3] - gy)
-    overlay = ScreenshotOverlay(root, vw, vh, user32, kernel32,
-                          hint=HINT_TEXT_DSH if bounds is not None else HINT_TEXT,
-                          bounds=bounds)
+    overlay = ScreenshotOverlay(root, vw, vh, user32, kernel32, bounds=bounds)
 
     try:
         if target_mode == "dsh":
@@ -1004,6 +1713,9 @@ def main():
                     user32.ShowWindow(hwnd, SW_MINIMIZE)
                 time.sleep(MINIMIZE_SETTLE)
             raw = grab(user32, gdi32, vx, vy, vw, vh)
+            # 悬停候选必须在「抓到帧之后、浮层显示之前」采集：
+            # 这时的窗口就是画面里的窗口，而浮层自己还没出现（否则会挡住所有命中）。
+            overlay.windows = collect_windows(user32, dwmapi, gx, gy, vw, vh)
 
         # 先把冻结帧编码好、交给浮层，**之后**才显示窗口：浮层一露面就是成品画面，
         # 中间那 0.2~0.35 s 屏幕上是桌面（DSH 已收起），不会闪窗口、也不会黑屏。
@@ -1015,20 +1727,69 @@ def main():
         root.attributes("-topmost", True)
         root.lift()
         pump(root)
-        overlay.layout_hint()
         overlay.claim_keyboard()
 
         if "--selftest-ui" in sys.argv:
             def scripted():
-                area = overlay.bounds
-                if area is None:
-                    area = (vx + 300, vy + 200, vx + 900, vy + 600)
-                overlay.sel = area
-                overlay.reveal(overlay.sel)
-                overlay.draw_selection(overlay.sel)
-                overlay.finish()
+                area = overlay.bounds if overlay.bounds is not None else (300, 200, 900, 600)
+                overlay._enter_adjust(area)
+                start = overlay.sel
+                # 模拟拖右下角手柄放大，再点「确认」——覆盖缩放 + 落图整条链路。
+                overlay.drag_kind = "se"
+                overlay.drag_origin = (start[0], start[1], start)
+
+                class _Event:
+                    x = start[2] + 40
+                    y = start[3] + 30
+
+                overlay.on_drag(_Event())
+                overlay.drag_kind = None
+                sys.stderr.write(f"adjust sel={overlay.sel} state={overlay.state}\n")
+                root.after(200, overlay.confirm)
 
             root.after(500, scripted)
+
+        if "--selftest-hover-ui" in sys.argv:
+            def scripted_hover():
+                # 用合成事件走一遍悬停绑定：清单非空时必须命中一个窗口并进入 hover。
+                point = None
+                if overlay.windows:
+                    _hwnd, rect, _title = overlay.windows[0]
+                    point = ((rect[0] + rect[2]) // 2, (rect[1] + rect[3]) // 2)
+                else:
+                    point = (10, 10)
+
+                class _Motion:
+                    x, y = point
+
+                overlay.on_motion(_Motion())
+                overlay.hover_check_ok = (
+                    (not overlay.windows and overlay.state == "idle")
+                    or (bool(overlay.windows) and overlay.state == "hover" and overlay.sel is not None)
+                )
+                sys.stderr.write(
+                    f"after-hover state={overlay.state} sel={overlay.sel} "
+                    f"windows={len(overlay.windows)} ok={overlay.hover_check_ok}\n")
+                overlay.cancel()
+
+            root.after(500, scripted_hover)
+
+        if "--selftest-ui-double" in sys.argv:
+            def scripted_double():
+                area = overlay.bounds if overlay.bounds is not None else (300, 200, 900, 600)
+                overlay.hover = (area, "selftest")
+                overlay.state = "hover"
+                overlay.sel = area
+                overlay.reveal(area)
+                overlay.draw_selection(area)
+                overlay.on_double(None)
+                overlay.double_check_ok = overlay.state == "adjust" and not overlay.done
+                sys.stderr.write(
+                    f"after-double state={overlay.state} done={overlay.done} "
+                    f"ok={overlay.double_check_ok}\n")
+                overlay.cancel()
+
+            root.after(500, scripted_double)
 
         if "--selftest-focus" in sys.argv:
             def report_focus():
@@ -1052,12 +1813,8 @@ def main():
                 overlay.cancel()
 
             def prep():
-                area = overlay.bounds
-                if area is None:
-                    area = (vx + 300, vy + 200, vx + 900, vy + 600)
-                overlay.sel = area
-                overlay.reveal(overlay.sel)
-                overlay.draw_selection(overlay.sel)
+                area = overlay.bounds if overlay.bounds is not None else (300, 200, 900, 600)
+                overlay._enter_adjust(area)
                 root.after(150, dump)
 
             root.after(400, prep)
@@ -1083,6 +1840,25 @@ def main():
             # 热键在别的应用里按的：这次没有收起过自己，得主动把 DSH 抬回来。
             target = focus_app_window(user32, dwmapi, kernel32)
             sys.stderr.write(f"focus-requested target={target}\n")
+
+    if "--selftest-ui-double" in sys.argv and getattr(overlay, "double_check_ok", True) is False:
+        sys.stderr.write("selftest-ui-double: 双击后不应落图\n")
+        raise SystemExit(9)
+
+    if "--selftest-hover-ui" in sys.argv and getattr(overlay, "hover_check_ok", True) is False:
+        sys.stderr.write("selftest-hover-ui: 悬停没有进入可调整前的 hover 态\n")
+        raise SystemExit(9)
+
+    if overlay.copied:
+        # 「复制」：把当前选区写进剪贴板，然后以退出码 7 收场（不落图）。
+        cropped, cw, ch = crop_bgra(raw, vw, vh, overlay.sel)
+        if cw <= 0 or ch <= 0:
+            raise SystemExit(2)
+        if copy_dib_to_clipboard(user32, kernel32, cropped, cw, ch):
+            sys.stderr.write(f"copied {cw}x{ch}\n")
+            raise SystemExit(EXIT_COPIED)
+        sys.stderr.write("clipboard write failed\n")
+        raise SystemExit(3)
 
     if overlay.cancelled or not overlay.done or not is_selectable(overlay.sel):
         raise SystemExit(2)

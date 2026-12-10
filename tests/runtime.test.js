@@ -95,6 +95,39 @@ test('并发保护：一次只允许一个框选', async (t) => {
   }
 })
 
+test('复制契约：脚本以 exit 7 表示「已复制」，宿主翻成 { copied: true }', async (t) => {
+  const python = await resolvePython()
+  if (python === null || python === '') {
+    t.skip('本机没有可用的 Python')
+    return
+  }
+  const raw = await runScript([python, findScriptPath(), '--selftest-copied'])
+  assert.equal(raw.code, 7)
+  assert.equal(raw.stdout.trim(), '', '复制路径不应输出图像数据')
+
+  const previous = process.env.DSH_SCREENSHOT_SELFTEST
+  process.env.DSH_SCREENSHOT_SELFTEST = 'selftest-copied'
+  try {
+    const result = await pickRegion()
+    assert.deepEqual(result, { copied: true })
+  } finally {
+    if (previous === undefined) delete process.env.DSH_SCREENSHOT_SELFTEST
+    else process.env.DSH_SCREENSHOT_SELFTEST = previous
+  }
+})
+
+test('悬停候选：清单可枚举、桌面点不命中', async (t) => {
+  const python = await resolvePython()
+  if (python === null || python === '') {
+    t.skip('本机没有可用的 Python')
+    return
+  }
+  const result = await runScript([python, findScriptPath(), '--selftest-hover'])
+  assert.equal(result.code, 0, result.stderr)
+  assert.match(result.stdout, /windows=\d+/)
+  assert.match(result.stdout, /pick desktop .* -> None/)
+})
+
 test('真实浮层端到端（默认跳过，设 DSH_SCREENSHOT_UI_TEST=1 启用）', async (t) => {
   if (process.env.DSH_SCREENSHOT_UI_TEST !== '1') {
     t.skip('会短暂接管屏幕，默认不跑')
@@ -110,8 +143,9 @@ test('真实浮层端到端（默认跳过，设 DSH_SCREENSHOT_UI_TEST=1 启用
   try {
     const result = await pickRegion()
     assert.equal(result.cancelled, undefined)
-    assert.equal(result.width, 600)
-    assert.equal(result.height, 400)
+    // selftest-ui 会从 (300,200)-(900,600) 拖右下角手柄放大 40×30，再点确认。
+    assert.equal(result.width, 640)
+    assert.equal(result.height, 430)
     assert.match(result.dataUrl, /^data:image\/png;base64,iVBOR/)
   } finally {
     delete process.env.DSH_SCREENSHOT_SELFTEST

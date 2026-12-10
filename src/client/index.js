@@ -47,6 +47,16 @@ const pageToken = Math.random().toString(36).slice(2) + Date.now().toString(36)
 /** SSE 连接状态：只建一条，所有会话共用。 */
 let eventStream = null
 
+/** 看门狗定时器（0=未安装）与已重建次数。 */
+let streamWatch = 0
+let streamRevives = 0
+
+/** 看门狗间隔：插件热重载后最多这么久恢复热键推送。 */
+const STREAM_WATCH_MS = 5000
+
+/** 最多重建多少次就放弃（约 5 分钟），避免宿主根本不支持时每 5 秒打一次。 */
+const STREAM_MAX_REVIVES = 60
+
 const STRINGS = {
   zh: {
     button: '截图提问',
@@ -62,6 +72,8 @@ const STRINGS = {
     pickingDsh: '框选 DSH 界面…',
     drafted: '已放入输入框，按回车发送',
     draftedDsh: '已截取 DSH 界面，按回车发送',
+    waiting: '已截图，等当前回复结束自动放入…',
+    copied: '已复制到剪贴板',
     cancelled: '已取消',
   },
   en: {
@@ -78,6 +90,8 @@ const STRINGS = {
     pickingDsh: 'Selecting inside DSH…',
     drafted: 'Added to the composer — press Enter to send',
     draftedDsh: 'DSH window captured — press Enter to send',
+    waiting: 'Captured. It will be added when the current reply finishes…',
+    copied: 'Copied to the clipboard',
     cancelled: 'Cancelled',
   },
 }
@@ -209,8 +223,34 @@ async function receiveCapturedImage(data) {
  * 页面拿不到宿主事件流时（老宿主、路由被拒），退回页面级快捷键。
  */
 function startEventStream() {
-  if (eventStream !== null) return eventStream
+  // 插件被停用/重载时，宿主的 SSE 路由会先消失：EventSource 收到非 2xx 会
+  // **永久关闭**（readyState=2），不会自己重连。所以这里补一条看门狗：
+  // 发现流已经死了就重建，插件热重载后最多几秒就恢复，不必刷新页面。
   if (typeof window === 'undefined' || typeof window.EventSource !== 'function') return null
+  if (eventStream !== null) return eventStream
+
+  // 插件被停用/重载时，宿主的 SSE 路由会先消失：EventSource 收到非 2xx 会
+  // **永久关闭**（readyState=2），不会自己重连。所以这里补一条看门狗：
+  // 发现流已经死了就重建，插件热重载后最多几秒就恢复，不必刷新页面。
+  if (streamWatch === 0 && typeof window.setInterval === 'function') {
+    streamWatch = window.setInterval(() => {
+      if (eventStream === null) return
+      if (eventStream.readyState !== 2) return
+      if (streamRevives >= STREAM_MAX_REVIVES) {
+        window.clearInterval(streamWatch)
+        streamWatch = 0
+        return
+      }
+      streamRevives += 1
+      try {
+        eventStream.close()
+      } catch {
+        // 已经关了
+      }
+      eventStream = null
+      startEventStream()
+    }, STREAM_WATCH_MS)
+  }
 
   let failures = 0
   const source = new window.EventSource('/screenshot/api/events')
@@ -220,6 +260,7 @@ function startEventStream() {
     const data = parseEventData(event)
     hostHotkey = data?.globalHotkey === true
     failures = 0
+    streamRevives = 0
   })
 
   source.addEventListener('hotkey', (event) => {
@@ -307,13 +348,23 @@ export function ScreenshotButton({ sessionId, ctx }) {
     setMenuOpen(false)
     try {
       const picked = await pickRegion({ mode })
+      if (picked.copied === true) {
+        showToast(text.copied, false)
+        return
+      }
       if (picked.cancelled === true) {
         showToast(text.cancelled, false)
         return
       }
       const file = await dataUrlToFile(picked.dataUrl, mode === 'dsh' ? 'dsh-window.png' : 'capture.png')
-      await deliverScreenshot({ ctx, sessionId, file })
-      showToast(mode === 'dsh' ? text.draftedDsh : text.drafted, false)
+      const result = await deliverScreenshot({
+        ctx,
+        sessionId,
+        file,
+        onWaiting: () => showToast(text.waiting, false),
+      })
+      // 输入框里是 / 命令且命令不收附件时，宿主会提醒一句；没提醒就报「已放入」。
+      showToast(result.warning ?? (mode === 'dsh' ? text.draftedDsh : text.drafted), false)
     } catch (reason) {
       const message = reason instanceof Error ? reason.message : String(reason)
       // 这一句说明另一次取景（多半是刚接管的全局热键）已经在跑了：让位，别报错。
@@ -323,7 +374,7 @@ export function ScreenshotButton({ sessionId, ctx }) {
       runningRef.current = false
       setBusyMode(null)
     }
-  }, [ctx, sessionId, showToast, text.cancelled, text.drafted, text.draftedDsh])
+  }, [ctx, sessionId, showToast, text.cancelled, text.copied, text.drafted, text.draftedDsh, text.waiting])
 
   /**
    * 全局热键那条路：图已经在宿主截好了，这里只负责放进输入框。
@@ -336,15 +387,20 @@ export function ScreenshotButton({ sessionId, ctx }) {
     setBusyMode(mode)
     try {
       const file = await dataUrlToFile(data.dataUrl, mode === 'dsh' ? 'dsh-window.png' : 'capture.png')
-      await deliverScreenshot({ ctx, sessionId, file })
-      showToast(mode === 'dsh' ? text.draftedDsh : text.drafted, false)
+      const result = await deliverScreenshot({
+        ctx,
+        sessionId,
+        file,
+        onWaiting: () => showToast(text.waiting, false),
+      })
+      showToast(result.warning ?? (mode === 'dsh' ? text.draftedDsh : text.drafted), false)
     } catch (reason) {
       showToast(reason instanceof Error ? reason.message : String(reason), true)
     } finally {
       runningRef.current = false
       setBusyMode(null)
     }
-  }, [ctx, sessionId, showToast, text.drafted, text.draftedDsh])
+  }, [ctx, sessionId, showToast, text.drafted, text.draftedDsh, text.waiting])
 
   /** 把本实例登记给事件流：热键结果推过来时，靠这张表挑会话。 */
   useEffect(() => {
