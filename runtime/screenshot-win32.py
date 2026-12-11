@@ -125,6 +125,8 @@ PILL_PAD_Y = 3
 FONT_BAR = ("Microsoft YaHei UI", 14)
 TOOLBAR_HEIGHT = 52
 TOOLBAR_GAP = 10
+# 全屏截图时浮条没地方停，直接停进选区右下角；离右边和下边各留这么多。
+TOOLBAR_INSET = 16
 TOOLBAR_PAD_X = 10
 TOOLBAR_PAD_Y = 4
 TOOLBAR_BUTTON_PAD = 0
@@ -373,13 +375,13 @@ def rounded_rect_points(x1, y1, x2, y2, radius, steps=6):
 
 
 def toolbar_layout(rect, screen_w, screen_h, widths, height=TOOLBAR_HEIGHT, gap=TOOLBAR_GAP,
-                   bounds=None):
+                   bounds=None, inset=TOOLBAR_INSET):
     """确认条的位置与三个按钮的矩形。
 
     widths 是三个按钮的文字宽度（Tk 量出来传进来，纯函数才好测）。
-    默认贴在选区右下、下方放不下就翻到上方，整体夹在屏幕内；
-    bounds 是「允许选的区域」（dsh 模式的窗口），浮条不能跑到它外面——
-    整窗选中时若按默认会落到黑区里，这里改成贴进窗口内部。
+    默认贴在选区右下、下方放不下就翻到上方；上下都放不下（整屏就是选区）时，
+    停进选区**右下角**、离两条边留 inset——这时 docked=True，尺寸角标要改放左上角躲开它。
+    bounds 是「允许选的区域」（dsh 模式的窗口），浮条不能跑到它外面。
     """
     pad = TOOLBAR_PAD_X
     button_gap = TOOLBAR_BUTTON_GAP
@@ -390,17 +392,32 @@ def toolbar_layout(rect, screen_w, screen_h, widths, height=TOOLBAR_HEIGHT, gap=
     if x1 < 0:
         x1 = 0
         x2 = total_w
+    docked = False
     y1 = rect[3] + gap
     if y1 + height > screen_h:
-        y1 = rect[1] - gap - height
+        above = rect[1] - gap - height
+        if above >= 0:
+            y1 = above
+        else:
+            # 上下都没有空地：全屏截图就是这种情形。停进选区右下角。
+            docked = True
+            y1 = rect[3] - inset - height
+            if y1 < rect[1] + inset:
+                y1 = rect[1] + inset
+            x2 = rect[2] - inset
+            x1 = x2 - total_w
+            if x1 < inset:
+                x1 = inset
+                x2 = x1 + total_w
     if bounds is not None:
         if x1 < bounds[0]:
             x1 = bounds[0]
             x2 = min(bounds[2], x1 + total_w)
         if y1 < bounds[1] or y1 + height > bounds[3]:
-            inside = rect[3] - height - gap
-            if inside >= rect[1]:
-                y1 = inside
+            inner = rect[3] - height - gap
+            if inner >= rect[1]:
+                y1 = inner
+                docked = True
     y1 = min(max(0, y1), max(0, screen_h - height))
     bar = (int(x1), int(y1), int(x2), int(y1 + height))
     buttons = {}
@@ -411,7 +428,7 @@ def toolbar_layout(rect, screen_w, screen_h, widths, height=TOOLBAR_HEIGHT, gap=
         width = widths[index]
         buttons[name] = (int(cursor), int(inner_top), int(cursor + width), int(inner_bottom))
         cursor += width + button_gap
-    return {"bar": bar, "buttons": buttons}
+    return {"bar": bar, "buttons": buttons, "docked": docked}
 
 
 def hit_test_toolbar(x, y, layout):
@@ -1184,10 +1201,17 @@ class ScreenshotOverlay:
         if self.sel is None or not is_selectable(self.sel):
             return
         x1, y1, x2, y2 = self.sel
-        bar_above = self.toolbar is not None and self.toolbar["bar"][3] <= y1
+        layout = self.toolbar
+        docked = bool(layout and layout.get("docked"))
+        bar_above = layout is not None and layout["bar"][3] <= y1
         self.canvas.itemconfigure(self.size_label, text=f"{x2 - x1} × {y2 - y1}", state="normal")
         box = None
-        if not bar_above:
+        if docked:
+            # 全屏：浮条停进右下角了，角标改放**左上角**，两边离得越远越好。
+            self.canvas.itemconfigure(self.size_label, anchor="nw")
+            self.canvas.coords(self.size_label, min(self.w - 10, x1 + 12), min(self.h - 10, y1 + 12))
+            box = self.canvas.bbox(self.size_label)
+        elif not bar_above:
             # 角标底边压在选区的上边缘外侧，右端对齐选区右边缘。
             self.canvas.itemconfigure(self.size_label, anchor="se")
             self.canvas.coords(self.size_label, min(self.w - 4, x2), y1 - 7)
@@ -1732,6 +1756,13 @@ def selftest():
     assert near_bottom["bar"][3] <= 800, "下方放不下时翻到选区上方"
     edge = toolbar_layout((1150, 300, 1190, 320), 1200, 900, widths)
     assert edge["bar"][0] >= 0 and edge["bar"][2] <= 1200, "整体夹在屏幕内"
+
+    # 整屏就是选区（上下都没空地）：停进右下角，离右边和下边各留 TOOLBAR_INSET。
+    full = toolbar_layout((0, 0, 1200, 900), 1200, 900, widths)
+    assert full["docked"] is True, "整屏时浮条要停进右下角"
+    assert full["bar"][2] == 1200 - TOOLBAR_INSET, full["bar"]
+    assert full["bar"][3] == 900 - TOOLBAR_INSET, full["bar"]
+    assert hit_test_toolbar(full["bar"][0] + 1, full["bar"][1] + 1, full) == "bar"
 
     # ---- 圆角：采样点落在框内、半径为 0 时退化成直角 ----
     points = rounded_rect_points(0, 0, 100, 40, 10)
