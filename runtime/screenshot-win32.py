@@ -119,16 +119,16 @@ MIN_SELECT = 8
 DIM_LEVEL = 0.42
 FONT = ("Microsoft YaHei UI", 13)
 # 确认条：轻量浮条——白底、大圆角、三项等权（图标 + 文字），没有实底主按钮。
-FONT_BAR = ("Microsoft YaHei UI", 15)
-TOOLBAR_HEIGHT = 62
+FONT_BAR = ("Microsoft YaHei UI", 14)
+TOOLBAR_HEIGHT = 52
 TOOLBAR_GAP = 10
-TOOLBAR_PAD_X = 12
-TOOLBAR_PAD_Y = 5
+TOOLBAR_PAD_X = 10
+TOOLBAR_PAD_Y = 4
 TOOLBAR_BUTTON_PAD = 0
-TOOLBAR_BUTTON_GAP = 14
-TOOLBAR_RADIUS = 16
-ICON_SIZE = 20
-ICON_TEXT_GAP = 9
+TOOLBAR_BUTTON_GAP = 12
+TOOLBAR_RADIUS = 14
+ICON_SIZE = 17
+ICON_TEXT_GAP = 8
 TOOLBAR_TEXT = (("copy", "复制"), ("cancel", "取消"), ("confirm", "确认"))
 COLOR_BAR_BG = "#FFFFFF"
 COLOR_BAR_BORDER = "#EDF0F5"
@@ -1030,6 +1030,8 @@ class ScreenshotOverlay:
         # 尺寸角标：深色药丸，按文字实际宽度在 draw_selection 里重建。
         self.size_bg = None
         self.size_label = self.canvas.create_text(0, 0, text="", anchor="ne", fill=COLOR_PILL_TEXT, font=FONT)
+        self._pill_font = tkfont.Font(family=FONT[0], size=FONT[1])
+        self._pill_box = None
         self._hide_chrome()
 
         self.canvas.bind("<Motion>", self.on_motion)
@@ -1058,6 +1060,7 @@ class ScreenshotOverlay:
             self.canvas.delete(self._pill_item)
             self._pill_item = None
             self._pill_photo = None
+        self._pill_box = None
         self._clear_handles()
         self._clear_toolbar()
 
@@ -1165,38 +1168,72 @@ class ScreenshotOverlay:
         x1, y1, x2, y2 = rect
         self.canvas.coords(self.sel_box, x1, y1, x2, y2)
         self.canvas.itemconfigure(self.sel_box, state="normal")
-        # 尺寸角标放右上角：确认条默认在右下方，两边不打架（整窗选中时条会贴进窗口内部）。
-        self.canvas.coords(self.size_label, min(self.w - 10, x2 - 10), max(6, y1 + 10))
-        self.canvas.itemconfigure(self.size_label, text=f"{x2 - x1} × {y2 - y1}", state="normal")
-        box = self.canvas.bbox(self.size_label)
-        if box is not None:
-            # 药丸底：圆角半径取高度的一半，跟着文字宽度走。
-            height = (box[3] - box[1]) + 10
-            pill = (box[0] - 9, box[1] - 5, box[2] + 9, box[1] - 5 + height)
-            pill = (max(0, pill[0]), max(0, pill[1]), min(self.w, pill[2]), min(self.h, pill[3]))
-            photo = None
-            if PIL_OK and pill[2] > pill[0] and pill[3] > pill[1]:
-                photo = self._aa_photo(pill, lambda d, s, ox, oy: d.rounded_rectangle(
-                    [(pill[0] - ox) * s, (pill[1] - oy) * s, (pill[2] - ox) * s, (pill[3] - oy) * s],
-                    radius=((pill[3] - pill[1]) / 2) * s, fill=COLOR_PILL_BG))
-            if photo is not None:
-                self._pill_photo = photo
-                if self._pill_item is None:
-                    self._pill_item = self.canvas.create_image(pill[0], pill[1], anchor="nw", image=photo)
-                else:
-                    self.canvas.itemconfigure(self._pill_item, image=photo)
-                    self.canvas.coords(self._pill_item, pill[0], pill[1])
-                if self.size_bg is not None:
-                    self.canvas.delete(self.size_bg)
-                    self.size_bg = None
-            elif self.size_bg is None:
-                self.size_bg = self.canvas.create_polygon(
-                    rounded_rect_points(pill[0], pill[1], pill[2], pill[3], height / 2),
-                    fill=COLOR_PILL_BG, outline="")
-            else:
-                self.canvas.coords(self.size_bg, *rounded_rect_points(pill[0], pill[1], pill[2], pill[3], height / 2))
+        self._place_pill()
         self.canvas.tag_raise(self.sel_box)
         self._raise_chrome()
+
+    def _place_pill(self):
+        """尺寸角标：优先贴在选区**外面的右上角**，不压住画面内容。
+
+        上面放不下、或确认条翻到了选区上方时，收进选区右上角——两种位置二选一，
+        总有一处不打架。
+        """
+        if self.sel is None or not is_selectable(self.sel):
+            return
+        x1, y1, x2, y2 = self.sel
+        bar_above = self.toolbar is not None and self.toolbar["bar"][3] <= y1
+        self.canvas.itemconfigure(self.size_label, text=f"{x2 - x1} × {y2 - y1}", state="normal")
+        box = None
+        if not bar_above:
+            # 角标底边压在选区的上边缘外侧，右端对齐选区右边缘。
+            self.canvas.itemconfigure(self.size_label, anchor="se")
+            self.canvas.coords(self.size_label, min(self.w - 4, x2), y1 - 7)
+            box = self.canvas.bbox(self.size_label)
+            if box is None or box[1] - 5 < 2:
+                box = None
+        if box is None:
+            self.canvas.itemconfigure(self.size_label, anchor="ne")
+            self.canvas.coords(self.size_label, min(self.w - 10, x2 - 10), max(6, y1 + 10))
+            box = self.canvas.bbox(self.size_label)
+        if box is None:
+            return
+        self._pill_box = (box[0] - 9, box[1] - 5, box[2] + 9, box[3] + 5)
+        self._paint_pill()
+
+    def _paint_pill(self):
+        if self._pill_box is None:
+            return
+        left, top, right, bottom = self._pill_box
+        left, top = max(0, left), max(0, top)
+        right, bottom = min(self.w, right), min(self.h, bottom)
+        if right - left < 2 or bottom - top < 2:
+            return
+        radius = (bottom - top) / 2
+        photo = None
+        if PIL_OK:
+            photo = self._aa_photo((left, top, right, bottom), lambda d, s, ox, oy: d.rounded_rectangle(
+                [(left - ox) * s, (top - oy) * s, (right - ox) * s, (bottom - oy) * s],
+                radius=radius * s, fill=COLOR_PILL_BG))
+        if photo is not None:
+            self._pill_photo = photo
+            if self._pill_item is None:
+                self._pill_item = self.canvas.create_image(left, top, anchor="nw", image=photo)
+            else:
+                self.canvas.itemconfigure(self._pill_item, image=photo)
+                self.canvas.coords(self._pill_item, left, top)
+            if self.size_bg is not None:
+                self.canvas.delete(self.size_bg)
+                self.size_bg = None
+        elif self.size_bg is None:
+            self.size_bg = self.canvas.create_polygon(
+                rounded_rect_points(left, top, right, bottom, radius),
+                fill=COLOR_PILL_BG, outline="")
+        else:
+            self.canvas.coords(self.size_bg,
+                               *rounded_rect_points(left, top, right, bottom, radius))
+        if self._pill_item is not None:
+            self.canvas.tag_raise(self._pill_item)
+        self.canvas.tag_raise(self.size_label)
 
     def _clear_handles(self):
         for item in self._handle_items:
@@ -1367,6 +1404,8 @@ class ScreenshotOverlay:
                 anchor="w", fill=COLOR_BAR_TEXT, font=FONT_BAR)
             self._toolbar_items.append(text)
             self._toolbar_buttons[name] = (bg, icons, text)
+        # 浮条翻到选区上方时，角标要让位（收进选区），所以布局定下来后再摆一次。
+        self._place_pill()
         self._raise_chrome()
 
     def _set_toolbar_hover(self, name):
