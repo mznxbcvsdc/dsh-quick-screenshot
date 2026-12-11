@@ -149,6 +149,18 @@ jobs:
           tail -n 5 publish.log | sed 's/^/::error::/'
           exit 1
 
+      - name: 触发国内镜像同步（best-effort）
+        if: steps.published.outputs.skip != 'true'
+        shell: bash
+        run: |
+          # npmmirror 是很多国内用户 pnpm 的默认 registry，它自己拉新版本有延迟。
+          # 不主动 ping 的话，刚发出来的版本在镜像上会「不存在」几分钟，
+          # 用户 `dsh plugin add <pkg>@<新版本>` 直接 E404 / NO_MATCHING_VERSION。
+          # 失败不影响发布本身——镜像同步只是锦上添花。
+          curl -sS -X PUT --max-time 20 https://registry.npmmirror.com/dsh-quick-screenshot/sync \
+            && echo "::notice::已请求 npmmirror 同步" \
+            || echo "::warning::npmmirror 同步请求失败（不影响 npm 上的发布）"
+
       - name: 发布结果自检（写进注解，公开可查）
         if: always()
         shell: bash
