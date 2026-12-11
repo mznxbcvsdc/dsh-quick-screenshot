@@ -117,7 +117,10 @@ SHELL_WINDOW_CLASSES = frozenset({"Progman", "WorkerW", "Shell_TrayWnd", "Shell_
 
 MIN_SELECT = 8
 DIM_LEVEL = 0.42
-FONT = ("Microsoft YaHei UI", 13)
+FONT = ("Microsoft YaHei UI", 9)
+# 尺寸角标的内边距（药丸底）：小一号的徽标，贴着选区不抢画面。
+PILL_PAD_X = 6
+PILL_PAD_Y = 3
 # 确认条：轻量浮条——白底、大圆角、三项等权（图标 + 文字），没有实底主按钮。
 FONT_BAR = ("Microsoft YaHei UI", 14)
 TOOLBAR_HEIGHT = 52
@@ -1197,7 +1200,8 @@ class ScreenshotOverlay:
             box = self.canvas.bbox(self.size_label)
         if box is None:
             return
-        self._pill_box = (box[0] - 9, box[1] - 5, box[2] + 9, box[3] + 5)
+        self._pill_box = (box[0] - PILL_PAD_X, box[1] - PILL_PAD_Y,
+                         box[2] + PILL_PAD_X, box[3] + PILL_PAD_Y)
         self._paint_pill()
 
     def _paint_pill(self):

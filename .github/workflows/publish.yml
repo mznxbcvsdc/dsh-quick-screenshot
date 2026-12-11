@@ -125,16 +125,29 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
+          # --provenance 会往 Sigstore 的透明度日志写一条记录；那边一抖（500），
+          # 整个发布就挂在这儿，跟包本身没关系。所以先带 provenance 试，
+          # 只有确认是 TLOG 的错才去掉它重试一次；其它错误（权限、2FA、网络）
+          # 照常失败，不做掩盖。
           if npm publish --provenance --access public --registry https://registry.npmjs.org/ > publish.log 2>&1; then
             tail -n 6 publish.log
-          else
-            echo "::error::npm publish 失败"
-            # GitHub 每个步骤只展示有限条注解，所以先挑出 npm 的报错行，
-            # 再把最后几行补上；不然一屏 npm notice 会把真正的原因挤掉。
-            grep -iE "npm (error|ERR!)" publish.log | head -n 8 | sed 's/^/::error::/' || true
-            tail -n 5 publish.log | sed 's/^/::error::/'
-            exit 1
+            echo "::notice::已带 provenance 发布"
+            exit 0
           fi
+          if grep -q 'TLOG_CREATE_ENTRY_ERROR' publish.log; then
+            echo "::warning::npm 透明度日志不可用（TLOG_CREATE_ENTRY_ERROR），去掉 provenance 重试一次"
+            if npm publish --access public --registry https://registry.npmjs.org/ > publish.log 2>&1; then
+              tail -n 6 publish.log
+              echo "::notice::已发布，本次没有 provenance（透明度日志故障导致的降级）"
+              exit 0
+            fi
+          fi
+          echo "::error::npm publish 失败"
+          # GitHub 每个步骤只展示有限条注解，所以先挑出 npm 的报错行，
+          # 再把最后几行补上；不然一屏 npm notice 会把真正的原因挤掉。
+          grep -iE "npm (error|ERR!)" publish.log | head -n 8 | sed 's/^/::error::/' || true
+          tail -n 5 publish.log | sed 's/^/::error::/'
+          exit 1
 
       - name: 发布结果自检（写进注解，公开可查）
         if: always()
