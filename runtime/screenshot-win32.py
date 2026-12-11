@@ -76,6 +76,19 @@ import sys
 import time
 import zlib
 
+# 浮条与尺寸角标用 Pillow 画成「先超采样、再缩回」的位图，圆角和图标才有抗锯齿；
+# Tk 的 canvas 图元只能画硬边（圆角是阶梯状的）。没有 Pillow 时全部退回 Tk 图元，
+# 功能不变，只是边缘会重新变成阶梯——所以这里是可选依赖，不是硬依赖。
+try:
+    from PIL import Image, ImageDraw, ImageTk
+    PIL_OK = True
+except Exception:  # pragma: no cover - 只有缺少 Pillow 的环境会走到
+    Image = ImageDraw = ImageTk = None
+    PIL_OK = False
+
+# 超采样倍数：3 倍足够把 1~2 px 的圆角磨平，渲染成本仍在毫秒级。
+AA_SCALE = 3
+
 # ---------- Win32 常量 ----------
 
 SRCCOPY = 0x00CC0020
@@ -982,6 +995,18 @@ class ScreenshotOverlay:
         self._toolbar_items = []
         self._toolbar_buttons = {}
         self._hovered_button = None
+        # 抗锯齿浮条/角标：底图原始 BGRA 像素（用来把半透明的边缘合成到真正的背景上），
+        # 以及复用同一个 canvas image 项，避免每次重画都新建图元把文字压在下面。
+        self._dim_bgra = None
+        self._bright_bgra = None
+        self._hole_rect = None
+        self._dim_w = self.w
+        self._dim_h = self.h
+        self._bar_photo = None
+        self._bar_item = None
+        self._bar_box = None
+        self._pill_photo = None
+        self._pill_item = None
         self._bar_font = tkfont.Font(family=FONT_BAR[0], size=FONT_BAR[1])
         self._label_widths = [self._bar_font.measure(label) for _name, label in TOOLBAR_TEXT]
         # 每个按钮：左右各 16 内边距 + 18 图标 + 9 间距 + 文字
@@ -1029,16 +1054,70 @@ class ScreenshotOverlay:
         if self.size_bg is not None:
             self.canvas.delete(self.size_bg)
             self.size_bg = None
+        if self._pill_item is not None:
+            self.canvas.delete(self._pill_item)
+            self._pill_item = None
+            self._pill_photo = None
         self._clear_handles()
         self._clear_toolbar()
 
-    def set_frames(self, dim_photo, bright_photo):
+    def set_frames(self, dim_photo, bright_photo, dim_bgra=None, bright_bgra=None):
         """冻结帧就位。调用方保证：这一句之后才让窗口显示。"""
         if self.done or self.cancelled:
             return
         self._dim_photo = dim_photo
         self._dim_source = bright_photo
+        if dim_bgra is not None:
+            # 压暗后的整屏 BGRA：抗锯齿位图的边缘要合成到它上面，才不会有灰边。
+            self._dim_bgra = dim_bgra
+        if bright_bgra is not None:
+            # 原色整屏：浮条/角标压在选区内时，边缘要按「亮块」而不是压暗底来合成。
+            self._bright_bgra = bright_bgra
         self.canvas.itemconfigure(self.base, image=dim_photo)
+
+    # ---- 抗锯齿绘制（Pillow） ----
+
+    def _bg_crop(self, left, top, right, bottom):
+        """从冻结帧里抠一块 RGB，作为半透明边缘的合成底色。
+
+        挖出来的亮块是单独一层：落在亮块里的像素要取原色，否则浮条压进选区时
+        边缘会带上压暗灰。
+        """
+        if not PIL_OK or self._dim_bgra is None:
+            return None
+        left, top = max(0, left), max(0, top)
+        right = min(self.w, right)
+        bottom = min(self.h, bottom)
+        width, height = right - left, bottom - top
+        if width <= 0 or height <= 0:
+            return None
+        stride = self._dim_w * 4
+        hole = self._hole_rect
+        rows = []
+        for y in range(top, bottom):
+            start = y * stride + left * 4
+            row = self._dim_bgra[start:start + width * 4]
+            if hole is not None and self._bright_bgra is not None and hole[1] <= y < hole[3]:
+                x1, x2 = max(left, hole[0]), min(right, hole[2])
+                if x2 > x1:
+                    a, b = (x1 - left) * 4, (x2 - left) * 4
+                    bright_start = y * stride + x1 * 4
+                    row = row[:a] + self._bright_bgra[bright_start:bright_start + (b - a)] + row[b:]
+            rows.append(row)
+        return Image.frombytes("RGB", (width, height), b"".join(rows), "raw", "BGRX")
+
+    def _aa_photo(self, box, paint):
+        """把 paint(draw, s, ox, oy) 画在 s 倍画布上再缩回来，合成到底图上。"""
+        left, top, right, bottom = box
+        bg = self._bg_crop(left, top, right, bottom)
+        if bg is None:
+            return None
+        width, height = right - left, bottom - top
+        layer = Image.new("RGBA", (width * AA_SCALE, height * AA_SCALE), (0, 0, 0, 0))
+        paint(ImageDraw.Draw(layer), AA_SCALE, left, top)
+        layer = layer.resize((width, height), Image.LANCZOS)
+        merged = Image.alpha_composite(bg.convert("RGBA"), layer).convert("RGB")
+        return ImageTk.PhotoImage(merged, master=self.root)
 
     def _raise_chrome(self):
         """描边与角标永远在亮块之上，别被选区盖住。"""
@@ -1050,6 +1129,8 @@ class ScreenshotOverlay:
             self.canvas.tag_raise(item)
         if self.size_bg is not None:
             self.canvas.tag_raise(self.size_bg)
+        if self._pill_item is not None:
+            self.canvas.tag_raise(self._pill_item)
         self.canvas.tag_raise(self.size_label)
 
     def reveal(self, rect):
@@ -1059,6 +1140,7 @@ class ScreenshotOverlay:
         if rect is None:
             self.canvas.itemconfigure(self.hole, image="")
             self._hole_photo = None
+            self._hole_rect = None
             return
         x1, y1, x2, y2 = rect
         x1, y1 = max(0, int(x1)), max(0, int(y1))
@@ -1066,7 +1148,9 @@ class ScreenshotOverlay:
         if x2 - x1 < 1 or y2 - y1 < 1:
             self.canvas.itemconfigure(self.hole, image="")
             self._hole_photo = None
+            self._hole_rect = None
             return
+        self._hole_rect = (x1, y1, x2, y2)
         crop = self.tk.PhotoImage()
         crop.tk.call(crop, "copy", self._dim_source, "-from", x1, y1, x2, y2)
         self.canvas.itemconfigure(self.hole, image=crop)
@@ -1087,13 +1171,30 @@ class ScreenshotOverlay:
         box = self.canvas.bbox(self.size_label)
         if box is not None:
             # 药丸底：圆角半径取高度的一半，跟着文字宽度走。
-            if self.size_bg is not None:
-                self.canvas.delete(self.size_bg)
             height = (box[3] - box[1]) + 10
-            self.size_bg = self.canvas.create_polygon(
-                rounded_rect_points(box[0] - 9, box[1] - 5, box[2] + 9, box[1] - 5 + height,
-                                    height / 2),
-                fill=COLOR_PILL_BG, outline="")
+            pill = (box[0] - 9, box[1] - 5, box[2] + 9, box[1] - 5 + height)
+            pill = (max(0, pill[0]), max(0, pill[1]), min(self.w, pill[2]), min(self.h, pill[3]))
+            photo = None
+            if PIL_OK and pill[2] > pill[0] and pill[3] > pill[1]:
+                photo = self._aa_photo(pill, lambda d, s, ox, oy: d.rounded_rectangle(
+                    [(pill[0] - ox) * s, (pill[1] - oy) * s, (pill[2] - ox) * s, (pill[3] - oy) * s],
+                    radius=((pill[3] - pill[1]) / 2) * s, fill=COLOR_PILL_BG))
+            if photo is not None:
+                self._pill_photo = photo
+                if self._pill_item is None:
+                    self._pill_item = self.canvas.create_image(pill[0], pill[1], anchor="nw", image=photo)
+                else:
+                    self.canvas.itemconfigure(self._pill_item, image=photo)
+                    self.canvas.coords(self._pill_item, pill[0], pill[1])
+                if self.size_bg is not None:
+                    self.canvas.delete(self.size_bg)
+                    self.size_bg = None
+            elif self.size_bg is None:
+                self.size_bg = self.canvas.create_polygon(
+                    rounded_rect_points(pill[0], pill[1], pill[2], pill[3], height / 2),
+                    fill=COLOR_PILL_BG, outline="")
+            else:
+                self.canvas.coords(self.size_bg, *rounded_rect_points(pill[0], pill[1], pill[2], pill[3], height / 2))
         self.canvas.tag_raise(self.sel_box)
         self._raise_chrome()
 
@@ -1118,6 +1219,9 @@ class ScreenshotOverlay:
         self._toolbar_buttons = {}
         self.toolbar = None
         self._hovered_button = None
+        self._bar_photo = None
+        self._bar_item = None
+        self._bar_box = None
 
     def _round_rect(self, rect, radius, **options):
         item = self.canvas.create_polygon(
@@ -1160,6 +1264,69 @@ class ScreenshotOverlay:
             self.canvas.itemconfigure(item, tags=("toolbar-icon",))
         return items
 
+    def _paint_icon(self, draw, s, ox, oy, name, left, center_y, hovered=None):
+        """把图标直接画进超采样层：线宽也跟着 s 放大，缩回来才是干净的圆角。"""
+        size = ICON_SIZE
+        top = center_y - size / 2
+        width = max(1, round(1.7 * s))
+
+        def px(v):
+            return (left + v - ox) * s
+
+        def py(v):
+            return (top + v - oy) * s
+
+        if name == "copy":
+            draw.rounded_rectangle([px(size * 0.42), py(1), px(size - 1), py(size - 5)],
+                                   radius=3 * s, outline=COLOR_BAR_TEXT, width=width)
+            front = COLOR_BAR_HOVER if hovered == "copy" else COLOR_BAR_BG
+            draw.rounded_rectangle([px(1), py(size * 0.28), px(size * 0.58 + 1), py(size - 1)],
+                                   radius=3 * s, fill=front, outline=COLOR_BAR_TEXT, width=width)
+        elif name == "cancel":
+            draw.line([px(3), py(3), px(size - 3), py(size - 3)], fill=COLOR_BAR_TEXT, width=width)
+            draw.line([px(size - 3), py(3), px(3), py(size - 3)], fill=COLOR_BAR_TEXT, width=width)
+        else:
+            draw.line([px(2.5), py(size * 0.55), px(size * 0.42), py(size - 4), px(size - 2), py(3)],
+                      fill=COLOR_BAR_TEXT, width=width, joint="curve")
+
+    def _paint_bar(self, hovered):
+        """把浮条的底、投影、悬停底和图标画成一张抗锯齿位图；文字仍由 Tk 画（更清晰）。"""
+        layout = self.toolbar
+        if not PIL_OK or layout is None or self._bar_box is None:
+            return
+        left, top, right, bottom = self._bar_box
+        x1, y1, x2, y2 = layout["bar"]
+
+        def paint(draw, s, ox, oy):
+            draw.rounded_rectangle(
+                [(x1 - 1 - ox) * s, (y1 + 2 - oy) * s, (x2 + 1 - ox) * s, (y2 + 4 - oy) * s],
+                radius=(TOOLBAR_RADIUS + 1) * s, fill=COLOR_BAR_SHADOW)
+            draw.rounded_rectangle(
+                [(x1 - ox) * s, (y1 - oy) * s, (x2 - ox) * s, (y2 - oy) * s],
+                radius=TOOLBAR_RADIUS * s, fill=COLOR_BAR_BG,
+                outline=COLOR_BAR_BORDER, width=max(1, s))
+            if hovered is not None:
+                rect = layout["buttons"][hovered]
+                draw.rounded_rectangle(
+                    [(rect[0] - 6 - ox) * s, (rect[1] - 4 - oy) * s,
+                     (rect[2] + 6 - ox) * s, (rect[3] + 4 - oy) * s],
+                    radius=10 * s, fill=COLOR_BAR_HOVER)
+            for name, _label in TOOLBAR_TEXT:
+                rect = layout["buttons"][name]
+                self._paint_icon(draw, s, ox, oy, name, rect[0] + TOOLBAR_BUTTON_PAD,
+                                 (rect[1] + rect[3]) / 2, hovered)
+
+        photo = self._aa_photo(self._bar_box, paint)
+        if photo is None:
+            return
+        self._bar_photo = photo
+        if self._bar_item is None:
+            self._bar_item = self.canvas.create_image(left, top, anchor="nw", image=photo)
+            self._toolbar_items.insert(0, self._bar_item)
+        else:
+            self.canvas.itemconfigure(self._bar_item, image=photo)
+            self.canvas.coords(self._bar_item, left, top)
+
     def _draw_toolbar(self):
         self._clear_toolbar()
         if self.sel is None:
@@ -1167,27 +1334,37 @@ class ScreenshotOverlay:
         layout = toolbar_layout(self.sel, self.w, self.h, self._bar_widths, bounds=self.bounds)
         self.toolbar = layout
         x1, y1, x2, y2 = layout["bar"]
-        # 一层很轻的“投影”：比浮条大 1px、往下错 2px。Tk 没有 alpha，
-        # 这层浅灰在深色压暗背景上只露出底部一条边，刚好像投影。
-        shadow = self.canvas.create_polygon(
-            rounded_rect_points(x1 - 1, y1 + 2, x2 + 1, y2 + 4, TOOLBAR_RADIUS + 1),
-            fill=COLOR_BAR_SHADOW, outline="")
-        self._toolbar_items.append(shadow)
-        self._round_rect((x1, y1, x2, y2), TOOLBAR_RADIUS,
-                         fill=COLOR_BAR_BG, outline=COLOR_BAR_BORDER, width=1)
+        aa = PIL_OK and self._dim_bgra is not None
+        if aa:
+            # 位图比浮条本体四周多留几像素：投影要往下溢 4 px，抗锯齿边缘也要一点余量。
+            self._bar_box = (max(0, int(x1) - 4), max(0, int(y1) - 2),
+                             min(self.w, int(x2) + 5), min(self.h, int(y2) + 7))
+            self._paint_bar(None)
+        else:
+            # 没有 Pillow：退回 Tk 图元（功能一样，圆角是阶梯状）。
+            shadow = self.canvas.create_polygon(
+                rounded_rect_points(x1 - 1, y1 + 2, x2 + 1, y2 + 4, TOOLBAR_RADIUS + 1),
+                fill=COLOR_BAR_SHADOW, outline="")
+            self._toolbar_items.append(shadow)
+            self._round_rect((x1, y1, x2, y2), TOOLBAR_RADIUS,
+                             fill=COLOR_BAR_BG, outline=COLOR_BAR_BORDER, width=1)
         for index, (name, label) in enumerate(TOOLBAR_TEXT):
             rect = layout["buttons"][name]
-            # 悬停底比点击区大一圈：按钮本身不留内边距（浮条才窄），高亮才有呼吸。
-            bg = self._round_rect(
-                (rect[0] - 6, rect[1] - 4, rect[2] + 6, rect[3] + 4), 10,
-                fill=COLOR_BAR_BG, outline="")
+            bg = None
+            icons = []
+            if not aa:
+                # 悬停底比点击区大一圈：按钮本身不留内边距（浮条才窄），高亮才有呼吸。
+                bg = self._round_rect(
+                    (rect[0] - 6, rect[1] - 4, rect[2] + 6, rect[3] + 4), 10,
+                    fill=COLOR_BAR_BG, outline="")
             center_y = (rect[1] + rect[3]) // 2
             icon_left = rect[0] + TOOLBAR_BUTTON_PAD
-            icons = self._draw_icon(name, icon_left, center_y, COLOR_BAR_TEXT)
+            if not aa:
+                icons = self._draw_icon(name, icon_left, center_y, COLOR_BAR_TEXT)
+                self._toolbar_items.extend(icons)
             text = self.canvas.create_text(
                 icon_left + ICON_SIZE + ICON_TEXT_GAP, center_y, text=label,
                 anchor="w", fill=COLOR_BAR_TEXT, font=FONT_BAR)
-            self._toolbar_items.extend(icons)
             self._toolbar_items.append(text)
             self._toolbar_buttons[name] = (bg, icons, text)
         self._raise_chrome()
@@ -1196,9 +1373,14 @@ class ScreenshotOverlay:
         if name == self._hovered_button:
             return
         self._hovered_button = name
+        if self._bar_item is not None and PIL_OK:
+            # 抗锯齿版：整张重画（悬停底和「复制」前面那张实底都在位图里）。
+            self._paint_bar(name)
+            return
         for button_name, (item, icons, _text) in self._toolbar_buttons.items():
             fill = COLOR_BAR_HOVER if button_name == name else COLOR_BAR_BG
-            self.canvas.itemconfigure(item, fill=fill)
+            if item is not None:
+                self.canvas.itemconfigure(item, fill=fill)
             # 「复制」前面那张框是实底（用来盖住后面那张的线），底色得跟着走。
             if button_name == "copy" and len(icons) > 1:
                 self.canvas.itemconfigure(icons[1], fill=fill)
@@ -1720,8 +1902,9 @@ def main():
         # 先把冻结帧编码好、交给浮层，**之后**才显示窗口：浮层一露面就是成品画面，
         # 中间那 0.2~0.35 s 屏幕上是桌面（DSH 已收起），不会闪窗口、也不会黑屏。
         bright = base64.b64encode(png_from_bgra(raw, vw, vh, level=1))
-        dimmed = base64.b64encode(png_from_bgra(raw.translate(dim_table()), vw, vh, level=1))
-        overlay.set_frames(tk.PhotoImage(data=dimmed), tk.PhotoImage(data=bright))
+        dim_raw = raw.translate(dim_table())
+        dimmed = base64.b64encode(png_from_bgra(dim_raw, vw, vh, level=1))
+        overlay.set_frames(tk.PhotoImage(data=dimmed), tk.PhotoImage(data=bright), dim_raw, raw)
 
         root.deiconify()
         root.attributes("-topmost", True)

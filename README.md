@@ -158,6 +158,10 @@ node tests/hotkey-e2e.mjs            # 热键 → 宿主抓屏 → SSE 全链路
 
 ## 更新记录
 
+- **0.3.2** —— 浮条和尺寸角标改成**抗锯齿渲染**：圆角、投影和三个图标先用 Pillow 按 3 倍
+  超采样画好，再缩回 1 倍并合成到冻结帧上——之前用 Tk 图元画，圆角是阶梯状的「像素边」。
+  文字仍交给 Tk（ClearType 更清晰）；选区内挖出的亮块也参与合成，所以浮条压进选区时
+  边缘不会带灰。没有 Pillow 的 Python 环境自动退回原来的 Tk 图元，功能不变。
 - **0.3.1** —— 插件介绍补上使用说明：新增 `locale/zh.json`、`locale/en.json` 的
   `meta.title` / `meta.description`，在插件页（以及插件市场卡片）直接写清两个全局快捷键
   `Ctrl+Alt+S`（截屏幕，先收起 DSH）与 `Ctrl+Alt+Shift+S`（只截 DSH 窗口）、相机按钮、
