@@ -58,17 +58,19 @@ function fakeRes() {
   return res
 }
 
-test('注册四条精确路由，并已挂到 effect 生命周期', () => {
+test('注册六条精确路由，并已挂到 effect 生命周期', () => {
   const { routes, disposers } = mount()
   assert.deepEqual([...routes.keys()].sort(), [
     '/screenshot/api/diag',
     '/screenshot/api/events',
+    '/screenshot/api/hello',
     '/screenshot/api/hotkey',
     '/screenshot/api/pick',
+    '/screenshot/api/report',
   ])
   assert.equal(routes.get('/screenshot/api/pick').kind, 'exact')
-  // 四条路由 + 事件流 + 热键桥，各自一个 effect。
-  assert.equal(disposers.length, 6)
+  // 六条路由 + 事件流 + 热键桥，各自一个 effect。
+  assert.equal(disposers.length, 8)
 })
 
 test('准入交给宿主：只有热键口声明 anonymous', () => {

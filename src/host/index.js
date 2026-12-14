@@ -32,6 +32,8 @@ export const inject = ['webServer']
 
 const ROUTE_PICK = '/screenshot/api/pick'
 const ROUTE_DIAG = '/screenshot/api/diag'
+const ROUTE_HELLO = '/screenshot/api/hello'
+const ROUTE_REPORT = '/screenshot/api/report'
 const ROUTE_EVENTS = '/screenshot/api/events'
 const ROUTE_HOTKEY = '/screenshot/api/hotkey'
 
@@ -105,6 +107,11 @@ export function apply(ctx) {
   /** 热键触发抓屏的并发闸门（pick.js 自己也有一层，这里只用来做去重与统计）。 */
   let hotkeyBusy = false
   const stats = { triggered: 0, dropped: 0, failed: 0 }
+  /** 页面自报的版本与交付阶段：出问题时从这里看，不必让人开 devtools。 */
+  let clientInfo = null
+  const clientReports = []
+  let captureSeq = 0
+  let lastCapture = null
 
   /**
    * 热键命中：先告诉页面「开始截了」，抓完再推成品或错误。
@@ -129,7 +136,10 @@ export function apply(ctx) {
         hub.broadcast('hotkey-cancel', { mode })
         return
       }
+      captureSeq += 1
+      lastCapture = { seq: captureSeq, at: Date.now(), mode, width: value.width, height: value.height }
       hub.broadcast('capture', {
+        seq: captureSeq,
         mode,
         width: value.width,
         height: value.height,
@@ -280,6 +290,9 @@ export function apply(ctx) {
             clients: hub.size(),
             ...stats,
           },
+          client: clientInfo,
+          reports: clientReports.slice(-10),
+          lastCapture,
         }
         writeJson(res, 200, { ok: true, value })
       } catch (error) {
@@ -287,4 +300,55 @@ export function apply(ctx) {
       }
     },
   }, ROUTE_DIAG)
+
+  // 页面自报身份：确认它跑的是哪一版客户端模块（热更新后有没有换过来）。
+  register(ctx, {
+    kind: 'exact',
+    path: ROUTE_HELLO,
+    handler: async (req, res) => {
+      if (req.method !== 'POST') {
+        writeError(res, 405, 'method', '只接受 POST')
+        return
+      }
+      let body
+      try {
+        body = await readJsonBody(req)
+      } catch (error) {
+        writeError(res, 400, 'bad-request', error instanceof Error ? error.message : String(error))
+        return
+      }
+      clientInfo = {
+        version: typeof body.version === 'string' ? body.version.slice(0, 40) : '',
+        at: Date.now(),
+      }
+      writeJson(res, 200, { ok: true })
+    },
+  }, ROUTE_HELLO)
+
+  // 交付阶段回报：收到 → 认领 → 放入（或失败原因）。diag 里能看到最近 10 条。
+  register(ctx, {
+    kind: 'exact',
+    path: ROUTE_REPORT,
+    handler: async (req, res) => {
+      if (req.method !== 'POST') {
+        writeError(res, 405, 'method', '只接受 POST')
+        return
+      }
+      let body
+      try {
+        body = await readJsonBody(req)
+      } catch (error) {
+        writeError(res, 400, 'bad-request', error instanceof Error ? error.message : String(error))
+        return
+      }
+      clientReports.push({
+        at: Date.now(),
+        seq: typeof body.seq === 'number' ? body.seq : null,
+        stage: typeof body.stage === 'string' ? body.stage.slice(0, 40) : '',
+        message: typeof body.message === 'string' ? body.message.slice(0, 300) : '',
+      })
+      if (clientReports.length > 20) clientReports.splice(0, clientReports.length - 20)
+      writeJson(res, 200, { ok: true })
+    },
+  }, ROUTE_REPORT)
 }
