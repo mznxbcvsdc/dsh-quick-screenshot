@@ -19,12 +19,6 @@ function mount(options = {}) {
       // 有 origin 才会去拉守护进程；测试里给一个假的，让它走「不启动」的分支。
       getOrigin: options.getOrigin,
     },
-    connection: {
-      requestRejection(req) {
-        if (options.reject === true) return 403
-        return req.headers['x-test-forbidden'] === '1' ? 403 : undefined
-      },
-    },
     effect(factory) {
       disposers.push(factory())
     },
@@ -77,19 +71,13 @@ test('注册四条精确路由，并已挂到 effect 生命周期', () => {
   assert.equal(disposers.length, 6)
 })
 
-test('闸门拒绝时返回 403，且不进入处理器', async () => {
-  const { routes } = mount({ reject: true })
-  const res = fakeRes()
-  await routes.get('/screenshot/api/pick').handler(fakeReq(), res)
-  assert.equal(res.record.status, 403)
-  assert.equal(JSON.parse(res.record.body).error.code, 'forbidden')
-})
-
-test('闸门可针对单个请求放行或拒绝', async () => {
+test('准入交给宿主：只有热键口声明 anonymous', () => {
   const { routes } = mount()
-  const res = fakeRes()
-  await routes.get('/screenshot/api/diag').handler(fakeReq({ headers: { 'x-test-forbidden': '1' } }), res)
-  assert.equal(res.record.status, 403)
+  // 浏览器带着凭据，走宿主默认的 required；本地守护进程没凭据，靠共享口令自证。
+  assert.equal(routes.get('/screenshot/api/hotkey').auth, 'anonymous')
+  for (const path of ['/screenshot/api/pick', '/screenshot/api/events', '/screenshot/api/diag']) {
+    assert.equal(routes.get(path).auth, undefined, `${path} 应使用默认 required`)
+  }
 })
 
 test('非 POST 请求返回 405', async () => {
@@ -167,14 +155,6 @@ test('事件流只接受 GET，且先发 hello 帧', async () => {
   const dataLine = text.split('\n').find((line) => line.startsWith('data: '))
   const hello = JSON.parse(dataLine.slice('data: '.length))
   assert.equal(typeof hello.globalHotkey, 'boolean')
-})
-
-test('事件流的闸门拒绝时返回 403，且不写 SSE 头', async () => {
-  const { routes } = mount({ reject: true })
-  const res = fakeRes()
-  await routes.get('/screenshot/api/events').handler(fakeReq({ method: 'GET' }), res)
-  assert.equal(res.record.status, 403)
-  assert.equal(JSON.parse(res.record.body).error.code, 'forbidden')
 })
 
 test('热键收件口必须带口令', async () => {
