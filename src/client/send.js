@@ -65,11 +65,33 @@ export function composerOf(ctx, sessionId) {
 export function tryComposerOf(ctx, sessionId) {
   const conversation = ctx.get('conversation')
   if (conversation === undefined || conversation === null) return null
-  if (conversation.input === undefined || typeof conversation.input.shell !== 'function') return null
+  const input = conversation.input
+  if (input === undefined || input === null) return null
   let shell
-  try {
-    shell = conversation.input.shell(sessionId)
-  } catch {
+  if (typeof input.shell === 'function') {
+    // DSH 0.2.x：按 sessionId 直接取。
+    try {
+      shell = input.shell(sessionId)
+    } catch {
+      return null
+    }
+  } else if (typeof input.shellFor === 'function') {
+    // DSH 0.3：输入外壳挂在 SessionBinding 上，先从 sessions 服务拿 binding。
+    const sessions = ctx.get('sessions')
+    if (sessions === undefined || sessions === null || typeof sessions.binding !== 'function') return null
+    let binding
+    try {
+      binding = sessions.binding(sessionId)
+    } catch {
+      return null
+    }
+    if (binding === undefined || binding === null) return null
+    try {
+      shell = input.shellFor(binding)
+    } catch {
+      return null
+    }
+  } else {
     return null
   }
   if (shell === undefined || shell === null || shell.actions === undefined) return null

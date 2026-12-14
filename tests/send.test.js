@@ -222,6 +222,44 @@ test('conversation 服务缺失：不静默失败', async () => {
   )
 })
 
+test('DSH 0.3 形状：input.shellFor(binding) 也能交付', async () => {
+  const calls = []
+  const shell = {
+    state: { getSnapshot: () => ({ phase: 'plain' }), subscribe: () => () => {} },
+    editor: { focus() {} },
+    actions: {
+      addAttachments(ids) {
+        calls.push(['addAttachments', ...ids])
+        return true
+      },
+    },
+  }
+  const conversation = {
+    createDrafts(sessionId, files, uploadImages) {
+      calls.push(['createDrafts', sessionId, uploadImages])
+      return files.map((_file, index) => ({ id: `a${index + 1}` }))
+    },
+    releaseDraftAttachment() {},
+    input: {
+      shellFor(binding) {
+        calls.push(['shellFor', binding.id])
+        return binding.ok ? shell : undefined
+      },
+    },
+  }
+  const ctx = {
+    get: (name) => {
+      if (name === 'conversation') return conversation
+      if (name === 'sessions') return { binding: (id) => (id === 's1' ? { id, ok: true } : undefined) }
+      return undefined
+    },
+  }
+  const result = await deliverScreenshot({ ctx, sessionId: 's1', file: FILE, mountTimeoutMs: 60 })
+  assert.deepEqual(result, { mode: 'drafted' })
+  assert.deepEqual(calls[0], ['shellFor', 's1'])
+  assert.deepEqual(calls.map((c) => c[0]).slice(1), ['createDrafts', 'addAttachments'])
+})
+
 test('focusComposer：editor 缺失或抛错时都不影响主流程', () => {
   assert.doesNotThrow(() => focusComposer({}))
   assert.doesNotThrow(() => focusComposer({ editor: { focus() { throw new Error('boom') } } }))

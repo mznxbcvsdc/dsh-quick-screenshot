@@ -158,6 +158,11 @@ node tests/hotkey-e2e.mjs            # 热键 → 宿主抓屏 → SSE 全链路
 
 ## 更新记录
 
+- **0.3.9** —— 适配 DSH 0.3 的会话输入接口：`conversation.input.shell(sessionId)` 已被
+  `conversation.input.shellFor(binding)` 取代（binding 来自 `sessions.binding(sessionId)`）。
+  插件之前拿不到输入外壳，交付永远停在「未挂载」。现在两条 API 都支持（0.2 用 `shell`，
+  0.3 用 `shellFor`）；另外在 `locale/*.json` 显式声明 `meta.detail: README.md`，保证插件页
+  重新显示 README（含使用说明与更新记录）。
 - **0.3.8** —— 排障用自报通道：页面加载时把客户端模块版本报给宿主，交付的每个阶段
   （received / duplicate / no-target / delivered / failed）也逐条上报，`/screenshot/api/diag`
   里能看到「页面是哪一版、这张图走到哪一步、失败原因是什么」。另外，没有相机按钮在场时

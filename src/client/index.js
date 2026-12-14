@@ -488,9 +488,12 @@ export function ScreenshotButton({ sessionId, ctx }) {
         file,
         onWaiting: () => showToast(text.waiting, false),
       })
+      report('delivered', data?.seq ?? null)
       showToast(result.warning ?? (mode === 'dsh' ? text.draftedDsh : text.drafted), false)
     } catch (reason) {
-      showToast(reason instanceof Error ? reason.message : String(reason), true)
+      const message = reason instanceof Error ? reason.message : String(reason)
+      report('failed', data?.seq ?? null, message)
+      showToast(message, true)
     } finally {
       runningRef.current = false
       setBusyMode(null)
