@@ -252,19 +252,36 @@ function pickDeliveryTarget() {
 }
 
 /**
- * 抢一次事件的交付权：同一个 seq 只让一个窗口交付。
+ * 抢一次事件的交付权：同一个 captureId 只让一个窗口交付。
  * 先占位、隔一拍再读回来——最后写入者胜，输的那个安静退出。
- * @param {number|undefined} seq
+ *
+ * 去重键必须是**全局唯一**的 captureId：SSE 的 seq 每次插件重载都从 1 重数，
+ * 拿它当键会把重载后的新截图误判成「重复」直接丢掉（localStorage 跨重载还在）。
+ * @param {string|number|undefined} seq
  * @returns {Promise<boolean>}
  */
 async function claimSequence(seq) {
-  if (typeof seq !== 'number') return true
+  if (typeof seq !== 'number' && typeof seq !== 'string') return true
   try {
     const key = `dsh-quick-screenshot/claim/${seq}`
     if (window.localStorage.getItem(key) !== null) return false
     window.localStorage.setItem(key, pageToken)
     await new Promise((resolve) => { window.setTimeout(resolve, 60) })
-    return window.localStorage.getItem(key) === pageToken
+    const won = window.localStorage.getItem(key) === pageToken
+    if (won) {
+      // 清掉旧版本留下的 claim 键，避免越积越多、也避免它们再撞新事件。
+      try {
+        for (let i = window.localStorage.length - 1; i >= 0; i -= 1) {
+          const k = window.localStorage.key(i)
+          if (k !== null && k.startsWith('dsh-quick-screenshot/claim/') && k !== key) {
+            window.localStorage.removeItem(k)
+          }
+        }
+      } catch {
+        // 清理失败不影响本次交付。
+      }
+    }
+    return won
   } catch {
     // 私密模式/禁用存储：没法去重，就按「我来交付」处理。
     return true
@@ -275,7 +292,7 @@ async function claimSequence(seq) {
 async function receiveCapturedImage(data) {
   if (typeof data?.dataUrl !== 'string' || data.dataUrl === '') return
   report('received', data.seq)
-  const allowed = await claimSequence(data.seq)
+  const allowed = await claimSequence(data.captureId ?? data.seq)
   if (!allowed) {
     report('duplicate', data.seq)
     return

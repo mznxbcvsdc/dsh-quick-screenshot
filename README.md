@@ -158,6 +158,10 @@ node tests/hotkey-e2e.mjs            # 热键 → 宿主抓屏 → SSE 全链路
 
 ## 更新记录
 
+- **0.3.10** —— 修「截了图但页面说 duplicate」：跨窗口去重用的是 SSE 的 `seq`，而它每次
+  插件重载都从 1 重数，页面又把 `claim/<seq>` 存在 localStorage 里跨重载保留——重载后的新截图
+  会被误判成「重复」直接丢掉。现在宿主为每次抓屏生成全局唯一的 `captureId`，页面按它去重，
+  并清掉旧版本留下的 claim 键。
 - **0.3.9** —— 适配 DSH 0.3 的会话输入接口：`conversation.input.shell(sessionId)` 已被
   `conversation.input.shellFor(binding)` 取代（binding 来自 `sessions.binding(sessionId)`）。
   插件之前拿不到输入外壳，交付永远停在「未挂载」。现在两条 API 都支持（0.2 用 `shell`，
