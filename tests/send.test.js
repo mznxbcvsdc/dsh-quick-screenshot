@@ -23,6 +23,14 @@ function fakeHost(options = {}) {
     publish()
   }
 
+  let shellPresent = options.shellMissing !== true
+  const uiWorkspace = {
+    openSession(target) {
+      calls.push(['openSession', target])
+      if (options.mountOnOpen === true) shellPresent = true
+    },
+  }
+
   const conversation = {
     createDrafts(sessionId, files, uploadImages) {
       calls.push(['createDrafts', sessionId, files.length, uploadImages])
@@ -35,7 +43,7 @@ function fakeHost(options = {}) {
     releaseDraftAttachment(id) { calls.push(['release', id]); attachments.delete(id) },
     input: {
       shell(sessionId) {
-        if (options.shellMissing === true) return undefined
+        if (!shellPresent) return undefined
         return {
           state: {
             getSnapshot: () => state,
@@ -64,7 +72,13 @@ function fakeHost(options = {}) {
     },
   }
 
-  const ctx = { get: (name) => (name === 'conversation' ? conversation : undefined) }
+  const ctx = {
+    get: (name) => {
+      if (name === 'conversation') return conversation
+      if (name === 'uiWorkspace') return uiWorkspace
+      return undefined
+    },
+  }
   return { ctx, calls, state, setPhase }
 }
 
@@ -182,9 +196,23 @@ test('相位白名单：只有三个冻结相位算「不可挂载」', () => {
   assert.equal(isFrozenPhase(undefined), false)
 })
 
-test('会话未挂载输入框：给出可诊断信息', async () => {
+test('输入框未挂载：先切回会话，挂上后照常放入', async () => {
+  const host = fakeHost({ shellMissing: true, mountOnOpen: true })
+  const result = await deliverScreenshot({
+    ctx: host.ctx, sessionId: 's9', file: FILE, mountTimeoutMs: 500,
+  })
+  assert.deepEqual(result, { mode: 'drafted' })
+  assert.deepEqual(host.calls[0], ['openSession', 's9'], '应先用会话导航把视图切回去')
+  assert.deepEqual(host.calls.map((call) => call[0]).slice(1), ['createDrafts', 'addAttachments'])
+})
+
+test('输入框始终挂不上：超时后给出可诊断信息', async () => {
   const host = fakeHost({ shellMissing: true })
-  await assert.rejects(() => deliverScreenshot({ ctx: host.ctx, sessionId: 's9', file: FILE }), /未挂载/)
+  await assert.rejects(
+    () => deliverScreenshot({ ctx: host.ctx, sessionId: 's9', file: FILE, mountTimeoutMs: 60 }),
+    /未挂载/,
+  )
+  assert.deepEqual(host.calls[0], ['openSession', 's9'])
 })
 
 test('conversation 服务缺失：不静默失败', async () => {

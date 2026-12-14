@@ -25,6 +25,15 @@ const WAIT_TIMEOUT_MS = 90000
 /** 解冻轮询间隔；同时订阅 state，正常情况下订阅先到。 */
 const WAIT_POLL_MS = 250
 
+/**
+ * 输入框没挂载时（设置页盖住了会话），等它挂回来的上限。
+ * 这一等通常伴随一次「切回会话」的导航，几百毫秒就好。
+ */
+const MOUNT_TIMEOUT_MS = 10000
+
+/** 等输入框挂载的轮询间隔。 */
+const MOUNT_POLL_MS = 120
+
 /** 取 conversation 服务；缺失时给出可诊断的错误。 */
 export function conversationOf(ctx) {
   const conversation = ctx.get('conversation')
@@ -40,14 +49,54 @@ export function composerOf(ctx, sessionId) {
   if (typeof conversation.createDrafts !== 'function') {
     throw new Error('宿主版本不支持 createDrafts（需要 DSH >= 0.2.2-rc.1）')
   }
-  if (conversation.input === undefined || typeof conversation.input.shell !== 'function') {
-    throw new Error('会话输入服务不可用（conversation.input）')
-  }
-  const shell = conversation.input.shell(sessionId)
-  if (shell === undefined || shell === null || shell.actions === undefined) {
+  const pair = tryComposerOf(ctx, sessionId)
+  if (pair === null) {
     throw new Error(`会话 ${sessionId} 的输入框未挂载`)
   }
+  return pair
+}
+
+/**
+ * 尝试拿输入外壳，**不抛**：未挂载时返回 null。
+ *
+ * 设置页会顶掉会话区，输入框随之卸载；这时调用方要么切回会话，要么等它挂回来。
+ * @returns {{conversation: object, shell: object}|null}
+ */
+export function tryComposerOf(ctx, sessionId) {
+  const conversation = ctx.get('conversation')
+  if (conversation === undefined || conversation === null) return null
+  if (conversation.input === undefined || typeof conversation.input.shell !== 'function') return null
+  let shell
+  try {
+    shell = conversation.input.shell(sessionId)
+  } catch {
+    return null
+  }
+  if (shell === undefined || shell === null || shell.actions === undefined) return null
   return { conversation, shell }
+}
+
+/**
+ * 等输入框挂回来（切回会话、关掉设置页之后）。
+ * @returns {Promise<{conversation: object, shell: object}|null>} 超时返回 null
+ */
+export function waitForComposer(ctx, sessionId, timeoutMs = MOUNT_TIMEOUT_MS, pollMs = MOUNT_POLL_MS) {
+  return new Promise((resolve) => {
+    const started = Date.now()
+    const check = () => {
+      const pair = tryComposerOf(ctx, sessionId)
+      if (pair !== null) {
+        resolve(pair)
+        return
+      }
+      if (Date.now() - started >= timeoutMs) {
+        resolve(null)
+        return
+      }
+      setTimeout(check, pollMs)
+    }
+    check()
+  })
 }
 
 /** 当前相位是否禁止挂附件。 */
@@ -165,8 +214,25 @@ export function focusComposer(shell) {
  * @param {number} [params.timeoutMs] 等待解冻的上限
  * @returns {Promise<{mode: 'drafted', warning?: string}>}
  */
-export async function deliverScreenshot({ ctx, sessionId, file, onWaiting, timeoutMs = WAIT_TIMEOUT_MS }) {
-  const { conversation, shell } = composerOf(ctx, sessionId)
+export async function deliverScreenshot({ ctx, sessionId, file, onWaiting, onNavigating, timeoutMs = WAIT_TIMEOUT_MS, mountTimeoutMs = MOUNT_TIMEOUT_MS }) {
+  // 服务缺失是配置问题，不是「没挂载」：立刻报出来，别去等一个永远不会来的输入框。
+  conversationOf(ctx)
+  let pair = tryComposerOf(ctx, sessionId)
+  if (pair === null) {
+    // 设置页/其它视图顶掉了会话区，输入框被卸载：先切回去，再等它挂上来。
+    // openSession 是 DSH 客户端的公开导航面；拿不到就只等，等不到再报错。
+    onNavigating?.()
+    try {
+      ctx.get('uiWorkspace')?.openSession?.(sessionId)
+    } catch {
+      // 导航失败不影响后面的等待：如果输入框自己挂回来，照常放入。
+    }
+    pair = await waitForComposer(ctx, sessionId, mountTimeoutMs)
+    if (pair === null) {
+      throw new Error('会话输入框未挂载：切回该会话后会自动放入')
+    }
+  }
+  const { conversation, shell } = pair
 
   let state = snapshotOf(shell)
   if (isFrozenPhase(state?.phase)) {

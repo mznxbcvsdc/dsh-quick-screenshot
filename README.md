@@ -158,6 +158,10 @@ node tests/hotkey-e2e.mjs            # 热键 → 宿主抓屏 → SSE 全链路
 
 ## 更新记录
 
+- **0.3.7** —— 修「在设置页用 `Ctrl+Alt+Shift+S` 截图，确认后没落进输入框」：设置页会顶掉
+  会话区，相机按钮与输入框一起卸载，热键结果原先找不到交付目标就被静默丢掉。现在记住最近
+  一次的会话；结果到达时若输入框没挂载，先用 `uiWorkspace.openSession` 切回该会话、等它挂上
+  再放入（最多等 10 秒，等不到才报「输入框未挂载」）。
 - **0.3.6** —— 适配 DSH 0.3：WebServer 路由准入改由宿主负责（路由的 `auth` 策略，默认
   `required`），不再调用已被移除的 `connection.requestRejection()`；热键收件口显式声明
   `auth: 'anonymous'`，靠共享口令自证。修「DSH 更新后点相机按钮弹『抓屏接口返回了非 JSON

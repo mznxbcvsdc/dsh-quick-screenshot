@@ -38,6 +38,15 @@ const MENU_WIDTH = 216
 /** 已挂载的按钮实例：全局热键的结果要交给「当前看得见的那个会话」。 */
 const mountedButtons = new Set()
 
+/**
+ * 最近一次挂载的按钮所在会话。
+ *
+ * 设置页（或其他视图）会顶掉会话区，输入框和相机按钮一起卸载；这时热键截的图
+ * 仍然属于「你刚才在的那个会话」。记下它，结果到达时先试着直接交付，
+ * 输入框没挂就切回该会话再交付（见 send.js 的 deliverScreenshot）。
+ */
+let lastTarget = null
+
 /** 页面级快捷键让位给全局热键：宿主说热键进程就绪，就不再自己响应 keydown。 */
 let hostHotkey = false
 
@@ -214,8 +223,31 @@ async function receiveCapturedImage(data) {
   const allowed = await claimSequence(data.seq)
   if (!allowed) return
   const target = pickDeliveryTarget()
-  if (target === null) return
-  await target.deliver(data)
+  if (target !== null) {
+    await target.deliver(data)
+    return
+  }
+  // 没有按钮在：用户此刻在设置页之类的视图里。仍然交给「刚才那个会话」——
+  // 输入框若已卸载，交付会自己切回去并等它挂上。
+  if (lastTarget !== null) {
+    await deliverWithoutButton(lastTarget.ctx, lastTarget.sessionId, data)
+  }
+}
+
+/**
+ * 按钮不在场时的交付（设置页场景）。
+ * 失败没有 toast 可挂，记一条警告到控制台即可——真正的可见反馈是「切回会话后图在里面」。
+ */
+async function deliverWithoutButton(ctx, sessionId, data) {
+  const mode = data.mode === 'dsh' ? 'dsh' : 'screen'
+  try {
+    const file = await dataUrlToFile(data.dataUrl, mode === 'dsh' ? 'dsh-window.png' : 'capture.png')
+    await deliverScreenshot({ ctx, sessionId, file })
+  } catch (reason) {
+    if (typeof console !== 'undefined') {
+      console.warn('[dsh-quick-screenshot] 截图未能放入会话：', reason)
+    }
+  }
 }
 
 /**
@@ -412,10 +444,11 @@ export function ScreenshotButton({ sessionId, ctx }) {
       deliver: (data) => deliverPushed(data),
     }
     mountedButtons.add(entry)
+    lastTarget = { ctx, sessionId }
     return () => {
       mountedButtons.delete(entry)
     }
-  }, [deliverPushed, showToast])
+  }, [ctx, sessionId, deliverPushed, showToast])
 
   /**
    * 打开菜单：以按钮为锚点，默认向上弹；上方放不下才翻到下方。
